@@ -125,6 +125,32 @@ async def pop_session(session: CommentSession) -> CommentSession | None:
         return await pop_session_locked(session)
 
 
+async def complete_comment_verification_for_member(
+    client: Client, chat_id: int, user_id: int
+) -> bool:
+    """入群验证通过后缓存成员状态并关闭旧评论验证, 保留已发评论"""
+    try:
+        await comment_guard_manager.mark_member(chat_id, user_id)
+    except Exception as e:
+        logger.warning(f"缓存入群验证通过状态失败: chat_id={chat_id} | {e}")
+
+    sid = session_id(chat_id, user_id)
+    session = await load_session(sid)
+    if not session:
+        return False
+    async with LOCKS[sid]:
+        current = await pop_session_locked(session)
+    if not current:
+        return False
+
+    await delete_prompt(client, current)
+    logger.info(
+        f"入群验证通过, 关闭旧评论验证: user_id={user_id} | chat_id={chat_id} | "
+        f"保留 {len(current.msg_ids)} 条评论"
+    )
+    return True
+
+
 def task_key(session: CommentSession) -> str:
     return f"{session.sid}:{session.rid}"
 
