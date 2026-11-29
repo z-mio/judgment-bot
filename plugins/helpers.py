@@ -273,9 +273,13 @@ async def channel_comment_ids(
 
     if needed:
         try:
-            fetched = await cli.get_messages(chat_id, message_ids=list(needed))
-            extra = fetched if isinstance(fetched, list) else [fetched]
-            messages_by_id.update({m.id: m for m in extra if m and not m.empty})
+            needed_ids = list(needed)
+            for index in range(0, len(needed_ids), 200):
+                fetched = await cli.get_messages(
+                    chat_id, message_ids=needed_ids[index : index + 200], replies=0
+                )
+                extra = fetched if isinstance(fetched, list) else [fetched]
+                messages_by_id.update({m.id: m for m in extra if m and not m.empty})
         except Exception:
             logger.exception(f"补取频道评论线程消息失败: chat_id={chat_id}")
 
@@ -294,7 +298,7 @@ async def delete_member_messages(
     删除最近 100 条消息中该用户发送的消息, 返回删除条数
     """
     message_ids = list(range(max(msg_id - limit // 2, 1), msg_id + limit // 2 + 1))
-    msgs = await cli.get_messages(chat_id, message_ids=message_ids)
+    msgs = await cli.get_messages(chat_id, message_ids=message_ids, replies=0)
     messages = [m for m in msgs if not m.empty]
     protected = (
         await channel_comment_ids(cli, chat_id, messages)
