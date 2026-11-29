@@ -504,7 +504,11 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
 
     try:
         deleted = await delete_member_messages(
-            client, session.chat_id, session.user_id, verify_msg.id
+            client,
+            session.chat_id,
+            session.user_id,
+            verify_msg.id,
+            preserve_channel_comments=True,
         )
         logger.debug(
             f"已清理验证用户历史消息: {deleted} 条 | user_id={session.user_id} | "
