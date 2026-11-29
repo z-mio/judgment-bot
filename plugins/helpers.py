@@ -243,22 +243,76 @@ async def _delete_filtered_messages(
     return len(dms)
 
 
+def is_channel_comment(msg: Message, messages_by_id: dict[int, Message]) -> bool:
+    """是否频道评论消息; 直接回复频道自动转发, 或位于其评论线程内"""
+    if not msg.reply_to_message_id:
+        return False
+
+    parent = msg.reply_to_message or messages_by_id.get(msg.reply_to_message_id)
+    if parent and parent.automatic_forward:
+        return True
+
+    if not msg.reply_to_top_message_id:
+        return False
+    root = messages_by_id.get(msg.reply_to_top_message_id)
+    return bool(root and root.automatic_forward)
+
+
+async def channel_comment_ids(
+    cli: Client, chat_id: int, messages: list[Message]
+) -> set[int]:
+    """批量识别频道评论消息, 必要时一次性补取线程根消息"""
+    messages_by_id = {m.id: m for m in messages}
+    needed = set()
+    for msg in messages:
+        if msg.reply_to_message_id and not msg.reply_to_message:
+            needed.add(msg.reply_to_message_id)
+        if msg.reply_to_top_message_id:
+            needed.add(msg.reply_to_top_message_id)
+    needed.difference_update(messages_by_id)
+
+    if needed:
+        try:
+            needed_ids = list(needed)
+            for index in range(0, len(needed_ids), 200):
+                fetched = await cli.get_messages(
+                    chat_id, message_ids=needed_ids[index : index + 200], replies=0
+                )
+                extra = fetched if isinstance(fetched, list) else [fetched]
+                messages_by_id.update({m.id: m for m in extra if m and not m.empty})
+        except Exception:
+            logger.exception(f"补取频道评论线程消息失败: chat_id={chat_id}")
+
+    return {m.id for m in messages if is_channel_comment(m, messages_by_id)}
+
+
 async def delete_member_messages(
     cli: Client,
     chat_id: int,
     user_id: int,
     msg_id: int,
     limit: int = 100,
+    preserve_channel_comments: bool = False,
 ) -> int:
     """
     删除最近 100 条消息中该用户发送的消息, 返回删除条数
     """
-    return await _delete_filtered_messages(
-        cli,
-        chat_id,
-        range(max(msg_id - limit // 2, 1), msg_id + limit // 2 + 1),
-        lambda m: bool(m.from_user and m.from_user.id == user_id),
+    message_ids = list(range(max(msg_id - limit // 2, 1), msg_id + limit // 2 + 1))
+    msgs = await cli.get_messages(chat_id, message_ids=message_ids, replies=0)
+    messages = [m for m in msgs if not m.empty]
+    protected = (
+        await channel_comment_ids(cli, chat_id, messages)
+        if preserve_channel_comments
+        else set()
     )
+    dms = [
+        m.id
+        for m in messages
+        if m.from_user and m.from_user.id == user_id and m.id not in protected
+    ]
+    if dms:
+        await cli.delete_messages(chat_id, dms)
+    return len(dms)
 
 
 async def delete_bot_messages(

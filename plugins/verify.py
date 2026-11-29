@@ -26,6 +26,7 @@ from pyrogram.types import (
 )
 
 from log import logger
+from plugins.comment_verify import complete_comment_verification_for_member
 from plugins.filters import new_members, start_filter
 from plugins.helpers import (
     as_text,
@@ -503,7 +504,11 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
 
     try:
         deleted = await delete_member_messages(
-            client, session.chat_id, session.user_id, verify_msg.id
+            client,
+            session.chat_id,
+            session.user_id,
+            verify_msg.id,
+            preserve_channel_comments=True,
         )
         logger.debug(
             f"已清理验证用户历史消息: {deleted} 条 | user_id={session.user_id} | "
@@ -654,6 +659,15 @@ def verify_buttons(
     return Ikm([buttons])
 
 
+async def finish_comment_verification_after_pass(
+    client: Client, chat_id: int, user_id: int
+) -> None:
+    try:
+        await complete_comment_verification_for_member(client, chat_id, user_id)
+    except Exception as e:
+        logger.warning(f"清理旧评论验证失败: user_id={user_id} | chat_id={chat_id} | {e}")
+
+
 async def verify_pass(client: Client, context: VerifyContext, message: Message) -> None:
     session = context.session
     await record_verify_result(session.chat_id, session.rid, passed=True)
@@ -663,6 +677,7 @@ async def verify_pass(client: Client, context: VerifyContext, message: Message) 
         session.user_id,
         permissions=full_chat_permissions(),
     )
+    await finish_comment_verification_after_pass(client, session.chat_id, session.user_id)
     await message.reply(
         f"**{get_md_chat_link(context.chat)} 验证通过**",
         reply_markup=Ikm([[Ikb(text="返回群组", url=u)]])
@@ -729,6 +744,7 @@ async def admin_verify_pass(
         session.user_id,
         permissions=full_chat_permissions(),
     )
+    await finish_comment_verification_after_pass(client, session.chat_id, session.user_id)
     await callback.answer("已通过")
     await end_text(
         client,
