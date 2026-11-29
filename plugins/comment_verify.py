@@ -484,6 +484,10 @@ async def comment_verify_callback(client: Client, callback: CallbackQuery) -> No
         await callback.answer("验证已过期", show_alert=True)
         return
     sid, rid, action = parts
+    session = await load_session(sid)
+    if not session or session.rid != rid:
+        await callback.answer("验证已过期", show_alert=True)
+        return
 
     current = None
     denied_text = ""
