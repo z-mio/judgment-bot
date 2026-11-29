@@ -390,26 +390,25 @@ async def verify_failed(
     return banned
 
 
+async def recheck_comment_exemption(
+    client: Client, chat_id: int, user_id: int
+) -> bool:
+    """复查评论者当前是否免验证; 实时查询失败时按不免验证处理"""
+    if await comment_guard_manager.is_trusted(chat_id, user_id):
+        return True
+    try:
+        return await is_comment_verification_exempt(client, chat_id, user_id)
+    except Exception:
+        return False
+
+
 async def verify_timeout(client: Client, session: CommentSession) -> None:
     current = await pop_session(session)
     if not current:
         return
-    if await comment_guard_manager.is_trusted(current.chat_id, current.user_id):
+    if await recheck_comment_exemption(client, current.chat_id, current.user_id):
         logger.info(
-            f"评论者已受信任, 跳过评论验证: user_id={current.user_id} | "
-            f"chat_id={current.chat_id}"
-        )
-        await delete_prompt(client, current)
-        return
-    try:
-        exempt = await is_comment_verification_exempt(
-            client, current.chat_id, current.user_id
-        )
-    except Exception:
-        exempt = False
-    if exempt:
-        logger.info(
-            f"评论者已入群或为频道管理员, 跳过评论验证: user_id={current.user_id} | "
+            f"评论者已免验证, 跳过评论验证: user_id={current.user_id} | "
             f"chat_id={current.chat_id}"
         )
         await delete_prompt(client, current)
@@ -492,6 +491,7 @@ async def comment_verify_callback(client: Client, callback: CallbackQuery) -> No
     current = None
     denied_text = ""
     expired = False
+    exempt_on_reject = False
     async with LOCKS[sid]:
         session = await load_session(sid)
         if not session or session.rid != rid:
@@ -506,6 +506,9 @@ async def comment_verify_callback(client: Client, callback: CallbackQuery) -> No
             if await member_is_group_or_channel_admin(
                 client, session.chat_id, callback.from_user.id, channel_id
             ):
+                exempt_on_reject = action == "fail" and await recheck_comment_exemption(
+                    client, session.chat_id, session.user_id
+                )
                 current = await pop_session_locked(session)
             else:
                 denied_text = "权限不足"
@@ -525,14 +528,23 @@ async def comment_verify_callback(client: Client, callback: CallbackQuery) -> No
             await callback.answer("验证通过, 现在可以正常评论了")
         elif action == "pass":
             await callback.answer("已通过")
+        elif exempt_on_reject:
+            await callback.answer("对方已免验证")
         else:
             await callback.answer("已拒绝")
     except Exception as e:
         logger.warning(f"发送评论验证回执失败: sid={current.sid} | {e}")
 
     if action == "fail":
-        await verify_failed(
-            client, current, "被管理员拒绝", operator_id=callback.from_user.id
-        )
+        if exempt_on_reject:
+            logger.info(
+                f"评论者已免验证, 跳过管理员拒绝: user_id={current.user_id} | "
+                f"chat_id={current.chat_id} | operator_id={callback.from_user.id}"
+            )
+            await delete_prompt(client, current)
+        else:
+            await verify_failed(
+                client, current, "被管理员拒绝", operator_id=callback.from_user.id
+            )
     else:
         await verify_passed(client, current, operator_id=callback.from_user.id)
