@@ -241,9 +241,17 @@ def prompt_buttons(session: CommentSession) -> Ikm:
         [
             [
                 Ikb(
-                    text="😀",
+                    text="✅",
                     callback_data=f"{CALLBACK_PREFIX}{session.sid},{session.rid},pass",
-                )
+                ),
+                Ikb(
+                    text="😀",
+                    callback_data=f"{CALLBACK_PREFIX}{session.sid},{session.rid},verify",
+                ),
+                Ikb(
+                    text="❎",
+                    callback_data=f"{CALLBACK_PREFIX}{session.sid},{session.rid},fail",
+                ),
             ]
         ]
     )
@@ -341,7 +349,12 @@ async def safe_get_user(client: Client, user_id: int) -> User | None:
     return user if isinstance(user, User) else None
 
 
-async def verify_failed(client: Client, session: CommentSession, reason: str) -> bool:
+async def verify_failed(
+    client: Client,
+    session: CommentSession,
+    reason: str,
+    operator_id: int | None = None,
+) -> bool:
     """删除评论并累计失败次数, 连续失败达到上限时封禁; 返回是否已封禁"""
     try:
         await client.delete_messages(session.chat_id, session.msg_ids)
@@ -358,9 +371,11 @@ async def verify_failed(client: Client, session: CommentSession, reason: str) ->
         except Exception:
             logger.exception(f"封禁评论者失败: sid={session.sid}")
 
+    operator = f" | operator_id={operator_id}" if operator_id is not None else ""
     logger.info(
         f"评论验证{reason}: user_id={session.user_id} | chat_id={session.chat_id} | "
         f"已删除 {len(session.msg_ids)} 条评论 | 连续失败 {count} 次"
+        + operator
         + (" | 已封禁" if banned else "")
     )
     await end_prompt(
@@ -368,6 +383,8 @@ async def verify_failed(client: Client, session: CommentSession, reason: str) ->
         session,
         f"连续 {FAIL_BAN_LIMIT} 次验证未通过, 已封禁"
         if banned
+        else "管理员已拒绝, 评论已删除"
+        if operator_id is not None
         else "验证未通过, 评论已删除",
     )
     return banned
@@ -463,51 +480,55 @@ async def comment_verify(client: Client, msg: Message) -> None:
 @Client.on_callback_query(filters.regex(rf"^{CALLBACK_PREFIX}"))
 async def comment_verify_callback(client: Client, callback: CallbackQuery) -> None:
     parts = as_text(callback.data).removeprefix(CALLBACK_PREFIX).split(",")
-    session = (
-        await load_session(parts[0])
-        if len(parts) == 3 and parts[2] == "pass"
-        else None
-    )
-    if not session or session.rid != parts[1]:
+    if len(parts) != 3 or parts[2] not in {"verify", "pass", "fail"}:
         await callback.answer("验证已过期", show_alert=True)
         return
+    sid, rid, action = parts
 
     current = None
-    denied = False
+    denied_text = ""
     expired = False
-    is_self = False
-    async with LOCKS[session.sid]:
-        session = await load_session(parts[0])
-        if not session or session.rid != parts[1]:
+    async with LOCKS[sid]:
+        session = await load_session(sid)
+        if not session or session.rid != rid:
             expired = True
-        else:
-            is_self = callback.from_user.id == session.user_id
-            if is_self:
+        elif action == "verify":
+            if callback.from_user.id == session.user_id:
                 current = await pop_session_locked(session)
             else:
-                channel_id = await get_linked_channel_id(client, session.chat_id)
-                if await member_is_group_or_channel_admin(
-                    client, session.chat_id, callback.from_user.id, channel_id
-                ):
-                    current = await pop_session_locked(session)
-                else:
-                    denied = True
+                denied_text = "这不是你的验证"
+        else:
+            channel_id = await get_linked_channel_id(client, session.chat_id)
+            if await member_is_group_or_channel_admin(
+                client, session.chat_id, callback.from_user.id, channel_id
+            ):
+                current = await pop_session_locked(session)
+            else:
+                denied_text = "权限不足"
 
     if expired:
         await callback.answer("验证已过期", show_alert=True)
         return
-    if denied:
-        await callback.answer("这不是你的验证", show_alert=True)
+    if denied_text:
+        await callback.answer(denied_text, show_alert=True)
         return
     if not current:
         await callback.answer("验证已过期", show_alert=True)
         return
 
     try:
-        if is_self:
+        if action == "verify":
             await callback.answer("验证通过, 现在可以正常评论了")
+        elif action == "pass":
+            await callback.answer("已通过")
         else:
-            await callback.answer("已代对方完成验证")
+            await callback.answer("已拒绝")
     except Exception as e:
         logger.warning(f"发送评论验证回执失败: sid={current.sid} | {e}")
-    await verify_passed(client, current, operator_id=callback.from_user.id)
+
+    if action == "fail":
+        await verify_failed(
+            client, current, "被管理员拒绝", operator_id=callback.from_user.id
+        )
+    else:
+        await verify_passed(client, current, operator_id=callback.from_user.id)
