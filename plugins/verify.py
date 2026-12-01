@@ -532,10 +532,8 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
     wait_seconds = 0
     if session.mode == MODE_TURNSTILE:
         text = (
-            f"{user_link} 请在 **{TURNSTILE_PROMPT_SECONDS}** 秒内点击下方按钮。"
-            f"验证总时限为 **{TURNSTILE_TIMEOUT_SECONDS}** 秒。\n\n"
-            f"{user_link} Please click the button below within **{TURNSTILE_PROMPT_SECONDS}** seconds. "
-            f"The total time to complete verification is **{TURNSTILE_TIMEOUT_SECONDS}** seconds."
+            f"{user_link} 请在 **{TURNSTILE_PROMPT_SECONDS}** 秒内点击下方按钮。\n\n"
+            f"{user_link} Please click the button below within **{TURNSTILE_PROMPT_SECONDS}** seconds."
         )
         reply_markup = turnstile_verify_buttons(client, session)
     else:
