@@ -22,7 +22,7 @@
 
 ## ✨ Features
 
-- 🧩 **Join verification**: new members are muted and must click 😀 once 🥵 turns into it. Timing out or clicking too early gets them kicked for 1 minute. Admins can also approve or reject manually with ✅ / ❎
+- 🧩 **Join verification**: new members are muted and by default click 😀 once 🥵 turns into it. When Cloudflare Turnstile is configured, it switches to an in-group Telegram Mini App human check. Timing out or clicking too early gets them kicked for 1 minute. Admins can also approve or reject manually with ✅ / ❎
 - 🏷️ **Failure mark**: users who fail or time out are marked for 30 days. Their messages are deleted automatically until they pass verification
 - 🔨 **Community kicks**: members who joined at least 30 days ago can use `/kick` on newly joined spammers. The bot bans the target and removes their messages from the last 100 messages
 - 🚨 **Anti-raid mode**: turns on automatically when unusual join activity is detected. New members are kicked silently, so the bot stops flooding the chat with verification prompts
@@ -109,9 +109,14 @@ uv run bot.py
 | `REDIS_PORT` | Redis port | `6379` |
 | `REDIS_PASSWORD` | Redis password | Empty |
 | `DEBUG` | Set to `true` for debug logs | `false` |
+| `TURNSTILE_SITE_KEY` | Cloudflare Turnstile Site Key; enables Mini App verification when set with Secret Key | Empty |
+| `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key | Empty |
+| `TURNSTILE_HOSTNAME` | Expected hostname checked against Turnstile `siteverify` (optional) | Empty |
+| `VERIFY_WEB_HOST` | Bind host for the embedded verification web server | `0.0.0.0` |
+| `VERIFY_WEB_PORT` | Bind port for the embedded verification web server | `8080` |
 
 > [!TIP]
-> With `docker compose`, the Redis settings are injected automatically and usually don't need changes.
+> With `docker compose`, the Redis settings are injected automatically and usually don't need changes. To enable Turnstile verification, expose `VERIFY_WEB_PORT` behind an HTTPS reverse proxy and set that URL as the Main Mini App in `@BotFather` (`Bot Settings -> Configure Mini App`).
 
 ## 💬 FAQ
 

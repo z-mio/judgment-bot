@@ -182,6 +182,13 @@ def build_start_link(cli: Client, value: object) -> str:
     return f"https://t.me/{username}?start={payload}"
 
 
+def build_startapp_link(cli: Client, param: str) -> str:
+    username = cli.me.username if cli.me else ""
+    if not username:
+        raise ValueError("没有 username")
+    return f"https://t.me/{username}?startapp={param}"
+
+
 def as_text(data: str | bytes | None) -> str:
     """callback.data 等可能是 bytes 的值统一转 str"""
     return data.decode() if isinstance(data, bytes) else (data or "")

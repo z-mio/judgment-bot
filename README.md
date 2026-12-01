@@ -19,7 +19,7 @@
 
 ## ✨ 功能
 
-- 🧩 **入群验证**: 新成员先被禁言, 等 🥵 变成 😀 后点击完成验证; 超时或点错会被临时踢出 1 分钟, 管理员也可以点 ✅ / ❎ 手动处理
+- 🧩 **入群验证**: 新成员先被禁言, 默认等 🥵 变成 😀 后点击完成验证; 配置 Cloudflare Turnstile 后自动切换为群内直开 Telegram Mini App 人机验证; 超时或点错会被临时踢出 1 分钟, 管理员也可以点 ✅ / ❎ 手动处理
 - 🏷️ **失败标记**: 验证失败或超时的用户会被标记 30 天, 期间发的消息会被自动删除, 直到重新验证通过
 - 🔨 **群友协助击落**: 入群满 30 天的成员可以用 `/kick` 处理新进群的广告号, Bot 会封禁对方, 并清理最近 100 条消息里该用户发的内容
 - 🚨 **防轰炸模式**: 检测到异常入群时自动开启, 期间新成员会被静默踢出, 不再发验证消息刷屏
@@ -106,9 +106,14 @@ uv run bot.py
 | `REDIS_PORT` | Redis 端口 | `6379` |
 | `REDIS_PASSWORD` | Redis 密码 | 空 |
 | `DEBUG` | 设为 `true` 输出调试日志 | `false` |
+| `TURNSTILE_SITE_KEY` | Cloudflare Turnstile Site Key, 与 Secret Key 同时配置时启用 Mini App 验证 | 空 |
+| `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key | 空 |
+| `TURNSTILE_HOSTNAME` | 校验 Turnstile 返回的域名, 留空则不限制 | 空 |
+| `VERIFY_WEB_HOST` | 内嵌验证页 HTTP 监听地址 | `0.0.0.0` |
+| `VERIFY_WEB_PORT` | 内嵌验证页 HTTP 监听端口 | `8080` |
 
 > [!TIP]
-> 用 `docker compose` 部署时, Redis 配置会自动注入, 一般不需要改
+> 用 `docker compose` 部署时, Redis 配置会自动注入, 一般不需要改。启用 Turnstile 验证时, 需将 `VERIFY_WEB_PORT` 通过反向代理暴露为 HTTPS 域名, 并在 `@BotFather` 的 `Bot Settings -> Configure Mini App` 中填入该域名。
 
 ## 💬 FAQ
 

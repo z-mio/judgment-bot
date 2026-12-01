@@ -40,6 +40,8 @@ services:
     environment:
       - REDIS_HOST=redis
       - REDIS_PORT=6379
+    expose:
+      - "${VERIFY_WEB_PORT:-8080}"
     volumes:
       - ./logs:/app/logs
       - sessions:/app/sessions
