@@ -8,8 +8,14 @@ from plugins.comment_verify import (
     restore_comment_verify_sessions,
 )
 from plugins.helpers import COMMANDS
-from plugins.verify import cancel_all_verify_tasks, restore_verify_sessions
+from plugins.verify import (
+    cancel_all_verify_tasks,
+    check_turnstile_session,
+    complete_turnstile_verify,
+    restore_verify_sessions,
+)
 from services.redis_client import check_redis_connection, rc
+from services.verify_web import VerifyWebServer
 
 logger = logger.bind(name="Bot")
 
@@ -26,6 +32,7 @@ class JudgmentBot(Client):
             parse_mode=enums.ParseMode.MARKDOWN,
             workdir=bs.sessions_path,
         )
+        self._verify_web: VerifyWebServer | None = None
 
     async def start(self, **kwargs) -> Client:
         if not await check_redis_connection():
@@ -34,10 +41,29 @@ class JudgmentBot(Client):
         await self.set_menu()
         await restore_verify_sessions(self)
         await restore_comment_verify_sessions(self)
+        if bs.turnstile_site_key and bs.turnstile_secret_key:
+            self._verify_web = VerifyWebServer(
+                host=bs.verify_web_host,
+                port=bs.verify_web_port,
+                bot_token=bs.bot_token,
+                site_key=bs.turnstile_site_key,
+                secret_key=bs.turnstile_secret_key,
+                expected_hostname=bs.turnstile_hostname,
+                on_check_session=lambda vid, rid, uid, fetch_name: check_turnstile_session(
+                    self, vid, rid, uid, fetch_chat_name=fetch_name
+                ),
+                on_verify_pass=lambda vid, rid, uid: complete_turnstile_verify(
+                    self, vid, rid, uid
+                ),
+            )
+            await self._verify_web.start()
         return self
 
     async def stop(self, *args, **kwargs) -> Client:
         logger.info("Bot 正在停止...")
+        if self._verify_web:
+            await self._verify_web.stop()
+            self._verify_web = None
         await cancel_all_verify_tasks()
         await cancel_all_comment_verify_tasks()
         await rc.aclose()

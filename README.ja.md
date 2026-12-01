@@ -22,7 +22,7 @@
 
 ## ✨ 機能
 
-- 🧩 **入室認証**：新メンバーはまずミュートされ、🥵 が 😀 に変わってからクリックすると認証完了。タイムアウトや早押しの場合は 1 分間キックされます。管理者は ✅ / ❎ で手動処理も可能
+- 🧩 **入室認証**：新メンバーはまずミュートされ、デフォルトでは 🥵 が 😀 に変わってからクリックすると認証完了。Cloudflare Turnstile を設定すると、グループ内から直接開く Telegram Mini App の人間認証に自動で切り替わります。タイムアウトや早押しの場合は 1 分間キックされます。管理者は ✅ / ❎ で手動処理も可能
 - 🏷️ **失敗マーク**：認証に失敗またはタイムアウトしたユーザーは 30 日間マークされ、再認証に通るまで投稿は自動削除されます
 - 🔨 **メンバーによるキック**：参加から 30 日以上のメンバーは `/kick` で新規参加のスパムアカウントを処理できます。Bot は対象を BAN し、直近 100 件の中からその投稿を削除します
 - 🚨 **荒らし対策モード**：異常な参加を検知すると自動で有効化。新メンバーは無言でキックされ、認証メッセージでチャットが埋まるのを防ぎます
@@ -109,9 +109,14 @@ uv run bot.py
 | `REDIS_PORT` | Redis のポート | `6379` |
 | `REDIS_PASSWORD` | Redis のパスワード | 空 |
 | `DEBUG` | `true` でデバッグログを出力 | `false` |
+| `TURNSTILE_SITE_KEY` | Cloudflare Turnstile Site Key（Secret Key と両方設定すると Mini App 認証を有効化） | 空 |
+| `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key | 空 |
+| `TURNSTILE_HOSTNAME` | Turnstile 検証結果のホスト名を照合（任意） | 空 |
+| `VERIFY_WEB_HOST` | 内蔵認証ページの HTTP リッスンホスト | `0.0.0.0` |
+| `VERIFY_WEB_PORT` | 内蔵認証ページの HTTP リッスンポート | `8080` |
 
 > [!TIP]
-> `docker compose` でデプロイする場合、Redis の設定は自動で注入されるため通常は変更不要です。
+> `docker compose` でデプロイする場合、Redis の設定は自動で注入されるため通常は変更不要です。Turnstile 認証を使う場合は、`VERIFY_WEB_PORT` を HTTPS リバースプロキシ経由で公開し、`@BotFather` の `Bot Settings -> Configure Mini App` にその URL を設定してください。
 
 ## 💬 FAQ
 
