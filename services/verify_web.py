@@ -1,5 +1,6 @@
 import hashlib
 import hmac
+import ipaddress
 import json
 import time
 from collections.abc import Awaitable, Callable
@@ -133,16 +134,41 @@ def validate_init_data(
     )
 
 
+def _parse_ip(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    try:
+        return str(ipaddress.ip_address(raw.strip()))
+    except ValueError:
+        return None
+
+
+def _is_trusted_proxy(remote: str | None) -> bool:
+    if not remote:
+        return False
+    try:
+        addr = ipaddress.ip_address(remote.strip())
+    except ValueError:
+        return False
+    return addr.is_private or addr.is_loopback or addr.is_link_local
+
+
 def extract_client_ip(request: web.Request) -> str | None:
-    cf_ip = request.headers.get("CF-Connecting-IP", "").strip()
+    remote_ip = _parse_ip(request.remote)
+    if not _is_trusted_proxy(remote_ip):
+        return remote_ip
+
+    cf_ip = _parse_ip(request.headers.get("CF-Connecting-IP"))
     if cf_ip:
         return cf_ip
-    xff = request.headers.get("X-Forwarded-For", "").strip()
+
+    xff = request.headers.get("X-Forwarded-For", "")
     if xff:
-        first = xff.split(",", 1)[0].strip()
-        if first:
-            return first
-    return request.remote
+        for part in reversed(xff.split(",")):
+            ip = _parse_ip(part)
+            if ip:
+                return ip
+    return remote_ip
 
 
 async def verify_turnstile_token(
