@@ -13,6 +13,7 @@ from typing import Any, Literal, Self, cast
 
 from pyrogram import Client, filters
 from pyrogram.enums import ChatMemberStatus
+from pyrogram.errors import MessageIdInvalid
 from pyrogram.types import (
     CallbackQuery,
     Chat,
@@ -55,6 +56,7 @@ VERIFY_REFRESH_MIN_SECONDS = 5
 VERIFY_REFRESH_MAX_SECONDS = 10
 VERIFY_TIMEOUT_SECONDS = 30
 TURNSTILE_TIMEOUT_SECONDS = 180
+TURNSTILE_PROMPT_SECONDS = 30
 VERIFY_RETRY_SECONDS = 60
 # 兜底超时, 避免丢失定时任务后会话一直残留
 VERIFY_SESSION_TTL_SECONDS = 24 * 3600
@@ -71,7 +73,7 @@ STATE_PASSED: FinalState = "passed"
 STATE_FAILED: FinalState = "failed"
 STATE_TIMEOUT: FinalState = "timeout"
 
-TaskName = Literal["refresh", "timeout"]
+TaskName = Literal["refresh", "timeout", "delete_prompt"]
 VERIFY_TASKS: dict[str, asyncio.Task[None]] = {}
 BACKGROUND_TASKS: set[asyncio.Task[None]] = set()
 SESSION_LOCKS: defaultdict[str, asyncio.Lock] = defaultdict(asyncio.Lock)
@@ -261,7 +263,8 @@ def schedule_verify_task(
 
 
 def cancel_verify_tasks(session: VerifySession) -> None:
-    for name in cast(tuple[TaskName, TaskName], ("refresh", "timeout")):
+    names: tuple[TaskName, ...] = ("refresh", "timeout", "delete_prompt")
+    for name in names:
         cancel_task(VERIFY_TASKS, task_key(session, name))
 
 
@@ -499,6 +502,20 @@ async def init_context(client: Client, session: VerifySession) -> VerifyContext 
     return VerifyContext(session=session, chat=chat, member=member)
 
 
+def schedule_turnstile_prompt_deletion(
+    client: Client, session: VerifySession, now: int
+) -> None:
+    if session.timeout_at is None:
+        return
+    delete_at = session.timeout_at - TURNSTILE_TIMEOUT_SECONDS + TURNSTILE_PROMPT_SECONDS
+
+    async def delete_prompt() -> None:
+        with suppress(MessageIdInvalid):
+            await client.delete_messages(session.chat_id, session.current_verify_msg_id)
+
+    schedule_verify_task(session, "delete_prompt", max(0, delete_at - now), delete_prompt)
+
+
 async def send_start_verify_message(client: Client, context: VerifyContext) -> None:
     session = context.session
     if not context.member.user:
@@ -563,6 +580,7 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
     await save_session(session)
 
     if session.mode == MODE_TURNSTILE:
+        schedule_turnstile_prompt_deletion(client, session, int(time.time()))
         logger.info(
             f"开始验证 (Turnstile): {member_display_name(context.member)} | "
             f"user_id={session.user_id} | chat_id={session.chat_id} | "
@@ -675,6 +693,9 @@ def resume_verify_session(client: Client, session: VerifySession, now: int) -> b
             lambda: refresh_verify_message(client, session),
         )
         return True
+
+    if session.mode == MODE_TURNSTILE:
+        schedule_turnstile_prompt_deletion(client, session, now)
 
     # 无时间戳的旧会话按已过期处理
     delay = max(0, (session.timeout_at or now) - now)
@@ -1025,7 +1046,9 @@ async def end_text(client: Client, context: VerifyContext, text: str) -> None:
             link_preview_options=LinkPreviewOptions(is_disabled=True),
         )
         edited = True
-    except Exception:
+    except Exception as exc:
+        if session.mode == MODE_TURNSTILE and isinstance(exc, MessageIdInvalid):
+            return
         logger.exception(
             f"更新验证结果消息失败: user_id={session.user_id} | chat_id={session.chat_id}"
         )
