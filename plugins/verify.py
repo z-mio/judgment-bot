@@ -323,9 +323,13 @@ async def finish_session(session: VerifySession, final_state: FinalState) -> boo
     return await update_waiting_session(session, set_final_state)
 
 
-async def set_timeout_at(session: VerifySession, timeout_at: int) -> bool:
+async def set_timeout_at(
+    session: VerifySession, timeout_at: int, *, verify_msg_id: int | None = None
+) -> bool:
     def set_timeout(current: VerifySession) -> None:
         current.timeout_at = timeout_at
+        if verify_msg_id is not None:
+            current.verify_msg_id = verify_msg_id
 
     return await update_waiting_session(session, set_timeout)
 
@@ -528,9 +532,10 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
     wait_seconds = 0
     if session.mode == MODE_TURNSTILE:
         text = (
-            f"{user_link} 请在 **{TURNSTILE_TIMEOUT_SECONDS}** 秒内点击下方按钮完成人机验证\n\n"
-            f"{user_link} Please click the button below within "
-            f"**{TURNSTILE_TIMEOUT_SECONDS}** seconds to complete verification"
+            f"{user_link} 请在 **{TURNSTILE_PROMPT_SECONDS}** 秒内点击下方按钮。"
+            f"验证总时限为 **{TURNSTILE_TIMEOUT_SECONDS}** 秒。\n\n"
+            f"{user_link} Please click the button below within **{TURNSTILE_PROMPT_SECONDS}** seconds. "
+            f"The total time to complete verification is **{TURNSTILE_TIMEOUT_SECONDS}** seconds."
         )
         reply_markup = turnstile_verify_buttons(client, session)
     else:
@@ -649,13 +654,34 @@ async def refresh_verify_message(client: Client, session: VerifySession) -> None
         return
 
     try:
-        await client.edit_message_text(
-            chat_id=session.chat_id,
-            message_id=session.current_verify_msg_id,
-            text=text,
-            reply_markup=verify_buttons(client, session, "two"),
-            link_preview_options=LinkPreviewOptions(is_disabled=True),
-        )
+        reply_markup = verify_buttons(client, session, "two")
+        link_preview_options = LinkPreviewOptions(is_disabled=True)
+        try:
+            await client.edit_message_text(
+                chat_id=session.chat_id,
+                message_id=session.current_verify_msg_id,
+                text=text,
+                reply_markup=reply_markup,
+                link_preview_options=link_preview_options,
+            )
+        except MessageIdInvalid:
+            replacement = await client.send_message(
+                chat_id=session.chat_id,
+                text=text,
+                reply_markup=reply_markup,
+                link_preview_options=link_preview_options,
+            )
+            if replacement is None:
+                raise RuntimeError("发送替代验证提示未返回消息")
+            if not await set_timeout_at(
+                session,
+                int(time.time()) + VERIFY_TIMEOUT_SECONDS,
+                verify_msg_id=replacement.id,
+            ):
+                with suppress(MessageIdInvalid):
+                    await client.delete_messages(session.chat_id, replacement.id)
+                return
+            session.verify_msg_id = replacement.id
     except Exception:
         logger.exception(
             f"刷新验证提示失败: user_id={session.user_id} | chat_id={session.chat_id} | "
