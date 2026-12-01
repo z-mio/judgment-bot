@@ -703,26 +703,20 @@ async def restore_verify_sessions(client: Client) -> None:
         logger.info(f"已恢复验证会话: 继续等待 {resumed} 个 | 按超时处理 {expired} 个")
 
 
-def build_verify_markup(session: VerifySession, center_button: Ikb) -> Ikm:
-    return Ikm(
-        [
-            [
-                Ikb(
-                    text="✅",
-                    callback_data=str(
-                        CQData(session.validator_id, session.rid, "admin", "pass")
-                    ),
-                ),
-                center_button,
-                Ikb(
-                    text="❎",
-                    callback_data=str(
-                        CQData(session.validator_id, session.rid, "admin", "fail")
-                    ),
-                ),
-            ]
-        ]
+def build_verify_markup(
+    session: VerifySession, verify_button: Ikb, *, separate_row: bool = False
+) -> Ikm:
+    admin_pass = Ikb(
+        text="✅",
+        callback_data=str(CQData(session.validator_id, session.rid, "admin", "pass")),
     )
+    admin_fail = Ikb(
+        text="❎",
+        callback_data=str(CQData(session.validator_id, session.rid, "admin", "fail")),
+    )
+    if separate_row:
+        return Ikm([[verify_button], [admin_pass, admin_fail]])
+    return Ikm([[admin_pass, verify_button, admin_fail]])
 
 
 def turnstile_verify_buttons(client: Client, session: VerifySession) -> Ikm:
@@ -732,6 +726,7 @@ def turnstile_verify_buttons(client: Client, session: VerifySession) -> Ikm:
             text="🛡 点击验证 / Verify",
             url=build_startapp_link(client, session.startapp_param),
         ),
+        separate_row=True,
     )
 
 
