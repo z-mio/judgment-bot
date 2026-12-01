@@ -58,6 +58,8 @@ TURNSTILE_TIMEOUT_SECONDS = 180
 VERIFY_RETRY_SECONDS = 60
 # 兜底超时, 避免丢失定时任务后会话一直残留
 VERIFY_SESSION_TTL_SECONDS = 24 * 3600
+# 通过后短暂保留已通过状态, 避免成员再点旧 Mini App 按钮时误报已过期
+PASSED_SESSION_GRACE_SECONDS = 300
 
 VerifyMode = Literal["easy", "turnstile"]
 MODE_EASY: VerifyMode = "easy"
@@ -337,7 +339,10 @@ async def delete_session_if_current(session: VerifySession) -> None:
         current = await load_session(session.validator_id)
         if current and current.rid == session.rid:
             async with rc.pipeline() as pipe:
-                pipe.delete(session.validator_id)
+                if current.state == STATE_PASSED:
+                    pipe.expire(session.validator_id, PASSED_SESSION_GRACE_SECONDS)
+                else:
+                    pipe.delete(session.validator_id)
                 pipe.srem(verify_chat_key(session.chat_id), session.validator_id)
                 await pipe.execute()
 
@@ -974,6 +979,7 @@ async def admin_verify_pass(
 ) -> None:
     session = context.session
     await grant_verified_member(client, session)
+    await update_turnstile_dm_passed(client, context)
     await callback.answer("已通过")
     await end_text(
         client,
@@ -1214,6 +1220,10 @@ async def start_handler(client: Client, message: Message) -> None:
         message.stop_propagation()
         return
     if session.mode == MODE_TURNSTILE:
+        if session.state == STATE_PASSED:
+            await message.reply("你已通过验证")
+            message.stop_propagation()
+            return
         if (
             data.operate != "verify"
             or data.value != "turnstile"
