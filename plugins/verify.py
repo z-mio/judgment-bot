@@ -58,6 +58,8 @@ TURNSTILE_TIMEOUT_SECONDS = 180
 VERIFY_RETRY_SECONDS = 60
 # 兜底超时, 避免丢失定时任务后会话一直残留
 VERIFY_SESSION_TTL_SECONDS = 24 * 3600
+# 通过后短暂保留已通过状态, 避免成员再点旧 Mini App 按钮时误报已过期
+PASSED_SESSION_GRACE_SECONDS = 300
 
 VerifyMode = Literal["easy", "turnstile"]
 MODE_EASY: VerifyMode = "easy"
@@ -136,6 +138,7 @@ class VerifySession:
     # 定时任务的 Unix 时间戳, 重启后可恢复
     refresh_at: int | None = None
     timeout_at: int | None = None
+    dm_msg_id: int | None = None
 
     @classmethod
     def create(
@@ -159,6 +162,7 @@ class VerifySession:
         mode = data.get("mode", MODE_EASY)
         refresh_at = data.get("refresh_at")
         timeout_at = data.get("timeout_at")
+        dm_msg_id = data.get("dm_msg_id")
 
         if not isinstance(chat_id, int):
             raise ValueError("invalid chat_id")
@@ -176,6 +180,8 @@ class VerifySession:
             raise ValueError("invalid refresh_at")
         if timeout_at is not None and not isinstance(timeout_at, int):
             raise ValueError("invalid timeout_at")
+        if dm_msg_id is not None and not isinstance(dm_msg_id, int):
+            raise ValueError("invalid dm_msg_id")
 
         return cls(
             chat_id=chat_id,
@@ -186,6 +192,7 @@ class VerifySession:
             mode=cast(VerifyMode, mode),
             refresh_at=refresh_at,
             timeout_at=timeout_at,
+            dm_msg_id=dm_msg_id,
         )
 
     @property
@@ -213,6 +220,7 @@ class VerifySession:
                 "mode": self.mode,
                 "refresh_at": self.refresh_at,
                 "timeout_at": self.timeout_at,
+                "dm_msg_id": self.dm_msg_id,
             },
             separators=(",", ":"),
         )
@@ -319,12 +327,22 @@ async def set_timeout_at(session: VerifySession, timeout_at: int) -> bool:
     return await update_waiting_session(session, set_timeout)
 
 
+async def set_dm_msg_id(session: VerifySession, dm_msg_id: int) -> bool:
+    def set_msg_id(current: VerifySession) -> None:
+        current.dm_msg_id = dm_msg_id
+
+    return await update_waiting_session(session, set_msg_id)
+
+
 async def delete_session_if_current(session: VerifySession) -> None:
     async with SESSION_LOCKS[session.validator_id]:
         current = await load_session(session.validator_id)
         if current and current.rid == session.rid:
             async with rc.pipeline() as pipe:
-                pipe.delete(session.validator_id)
+                if current.state == STATE_PASSED:
+                    pipe.expire(session.validator_id, PASSED_SESSION_GRACE_SECONDS)
+                else:
+                    pipe.delete(session.validator_id)
                 pipe.srem(verify_chat_key(session.chat_id), session.validator_id)
                 await pipe.execute()
 
@@ -724,9 +742,25 @@ def turnstile_verify_buttons(client: Client, session: VerifySession) -> Ikm:
         session,
         Ikb(
             text="🛡 点击验证 / Verify",
-            url=build_startapp_link(client, session.startapp_param),
+            url=build_start_link(
+                client,
+                StartData(session.validator_id, session.rid, "verify", "turnstile"),
+            ),
         ),
         separate_row=True,
+    )
+
+
+def turnstile_dm_buttons(client: Client, session: VerifySession) -> Ikm:
+    return Ikm(
+        [
+            [
+                Ikb(
+                    text="🛡 开始验证 / Verify",
+                    url=build_startapp_link(client, session.startapp_param),
+                )
+            ]
+        ]
     )
 
 
@@ -824,6 +858,29 @@ async def check_turnstile_session(
     )
 
 
+async def update_turnstile_dm_passed(
+    client: Client, context: VerifyContext
+) -> None:
+    dm_msg_id = context.session.dm_msg_id
+    if not dm_msg_id:
+        return
+    try:
+        await client.edit_message_text(
+            chat_id=context.session.user_id,
+            message_id=dm_msg_id,
+            text=f"**{get_md_chat_link(context.chat)} 验证通过**",
+            reply_markup=Ikm([[Ikb(text="返回群组", url=u)]])
+            if (u := get_chat_link(context.chat))
+            else None,
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+    except Exception:
+        logger.debug(
+            f"更新私聊验证通过提示失败: user_id={context.session.user_id} | "
+            f"dm_msg_id={dm_msg_id}"
+        )
+
+
 async def complete_turnstile_verify(
     client: Client, validator_id: str, rid: str, user_id: int
 ) -> VerifyPassResult:
@@ -844,6 +901,7 @@ async def complete_turnstile_verify(
 
     try:
         await grant_verified_member(client, session)
+        await update_turnstile_dm_passed(client, context)
         task = asyncio.create_task(end_text(client, context, "验证通过"))
         BACKGROUND_TASKS.add(task)
         task.add_done_callback(BACKGROUND_TASKS.discard)
@@ -921,6 +979,7 @@ async def admin_verify_pass(
 ) -> None:
     session = context.session
     await grant_verified_member(client, session)
+    await update_turnstile_dm_passed(client, context)
     await callback.answer("已通过")
     await end_text(
         client,
@@ -1160,6 +1219,50 @@ async def start_handler(client: Client, message: Message) -> None:
         await message.reply("这不是你的验证")
         message.stop_propagation()
         return
+    if session.mode == MODE_TURNSTILE:
+        if session.state == STATE_PASSED:
+            await message.reply("你已通过验证")
+            message.stop_propagation()
+            return
+        if (
+            data.operate != "verify"
+            or data.value != "turnstile"
+            or not bs.turnstile_enabled
+            or session.state != STATE_WAITING_CLICK
+        ):
+            await message.reply("验证已过期")
+            message.stop_propagation()
+            return
+        remaining = max(0, (session.timeout_at or 0) - int(time.time()))
+        if remaining <= 0:
+            await message.reply("验证已过期")
+            message.stop_propagation()
+            return
+        chat_label = ""
+        try:
+            chat = await client.get_chat(session.chat_id)
+            if chat:
+                chat_label = f"{get_md_chat_link(chat)} "
+        except Exception:
+            pass
+        remaining = max(0, (session.timeout_at or 0) - int(time.time()))
+        if remaining <= 0:
+            await message.reply("验证已过期")
+            message.stop_propagation()
+            return
+        dm_msg = await message.reply(
+            f"**{chat_label}入群验证**\n\n"
+            f"请在 **{remaining}** 秒内点击下方按钮完成人机验证\n"
+            f"Please click the button below within **{remaining}** seconds "
+            f"to complete verification",
+            reply_markup=turnstile_dm_buttons(client, session),
+            link_preview_options=LinkPreviewOptions(is_disabled=True),
+        )
+        if dm_msg:
+            await set_dm_msg_id(session, dm_msg.id)
+        message.stop_propagation()
+        return
+
     if session.mode != MODE_EASY or data.operate != "verify" or data.value not in {
         "pass",
         "fail",
