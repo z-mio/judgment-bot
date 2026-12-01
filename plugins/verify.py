@@ -609,6 +609,9 @@ async def refresh_verify_message(client: Client, session: VerifySession) -> None
         f"**{VERIFY_TIMEOUT_SECONDS}** seconds"
     )
 
+    if not await set_timeout_at(session, int(time.time()) + VERIFY_TIMEOUT_SECONDS):
+        return
+
     try:
         await client.edit_message_text(
             chat_id=session.chat_id,
@@ -629,9 +632,6 @@ async def refresh_verify_message(client: Client, session: VerifySession) -> None
         f"验证提示已刷新: user_id={session.user_id} | chat_id={session.chat_id} | "
         f"rid={session.rid}"
     )
-
-    if not await set_timeout_at(session, int(time.time()) + VERIFY_TIMEOUT_SECONDS):
-        return
 
     schedule_verify_task(
         session,
@@ -679,6 +679,19 @@ async def restore_verify_sessions(client: Client) -> None:
         if not session or session.validator_id != key:
             continue
         if session.state != STATE_WAITING_CLICK:
+            continue
+
+        if session.mode == MODE_TURNSTILE and not bs.turnstile_enabled:
+            if (session.timeout_at or now) <= now:
+                resume_verify_session(client, session, now)
+                expired += 1
+            else:
+                session.mode = MODE_EASY
+                session.refresh_at = None
+                session.timeout_at = None
+                await save_session(session)
+                await refresh_verify_message(client, session)
+                resumed += 1
             continue
 
         if resume_verify_session(client, session, now):
@@ -750,11 +763,27 @@ async def finish_comment_verification_after_pass(
 async def grant_verified_member(client: Client, session: VerifySession) -> None:
     await record_verify_result(session.chat_id, session.rid, passed=True)
     await clear_verify_failed(session.chat_id, session.user_id)
-    await client.restrict_chat_member(
-        session.chat_id,
-        session.user_id,
-        permissions=full_chat_permissions(),
-    )
+    for attempt in range(1, 4):
+        try:
+            await client.restrict_chat_member(
+                session.chat_id,
+                session.user_id,
+                permissions=full_chat_permissions(),
+            )
+            break
+        except Exception:
+            if attempt == 3:
+                logger.exception(
+                    f"解禁新成员失败 (已重试 3 次): user_id={session.user_id} | "
+                    f"chat_id={session.chat_id} | rid={session.rid}"
+                )
+            else:
+                logger.warning(
+                    f"解禁新成员失败, 准备第 {attempt + 1} 次重试: "
+                    f"user_id={session.user_id} | chat_id={session.chat_id} | "
+                    f"rid={session.rid}"
+                )
+                await asyncio.sleep(0.5)
     await finish_comment_verification_after_pass(
         client, session.chat_id, session.user_id
     )
@@ -777,8 +806,7 @@ async def check_turnstile_session(
     if session.state != STATE_WAITING_CLICK:
         return SessionCheckResult(ok=False, code="expired")
 
-    remaining = max(0, (session.timeout_at or 0) - int(time.time()))
-    if remaining <= 0:
+    if (session.timeout_at or 0) <= int(time.time()):
         return SessionCheckResult(ok=False, code="expired")
 
     chat_name = ""
@@ -788,6 +816,11 @@ async def check_turnstile_session(
             chat_name = chat_display_name(chat)
         except Exception:
             pass
+
+    remaining = max(0, (session.timeout_at or 0) - int(time.time()))
+    if remaining <= 0:
+        return SessionCheckResult(ok=False, code="expired")
+
     return SessionCheckResult(
         ok=True,
         code="ok",

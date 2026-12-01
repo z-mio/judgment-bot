@@ -264,10 +264,13 @@
       }
     }
 
-    function startCountdown(chatName, seconds) {
+    function startCountdown(chatName, seconds, startedAtMs) {
       stopCountdown();
-      let left = Math.max(0, Number(seconds) || 0);
+      const baseMs = startedAtMs || Date.now();
+      const deadlineMs = baseMs + Math.max(0, Number(seconds) || 0) * 1000;
+      const getLeft = () => Math.max(0, Math.floor((deadlineMs - Date.now()) / 1000));
       const render = () => {
+        const left = getLeft();
         metaEl.innerHTML = "";
         if (chatName) {
           const span = document.createElement("span");
@@ -281,18 +284,19 @@
           timeEl.textContent = T.left(left);
           metaEl.appendChild(timeEl);
         }
+        return left;
       };
-      render();
-      if (left > 0) {
-        countdownTimer = setInterval(() => {
-          left -= 1;
-          render();
-          if (left <= 0) {
-            stopCountdown();
-            showTerminalError(T.expired);
-          }
-        }, 1000);
+      if (render() <= 0) {
+        showTerminalError(T.expired);
+        return false;
       }
+      countdownTimer = setInterval(() => {
+        if (render() <= 0) {
+          stopCountdown();
+          showTerminalError(T.expired);
+        }
+      }, 1000);
+      return true;
     }
 
     function showAction(label, onClick) {
@@ -434,6 +438,7 @@
       }
 
       try {
+        const reqStartedAt = Date.now();
         const resp = await fetch("/api/session", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
@@ -452,8 +457,9 @@
           showTerminalError(mapErrorCode(data.code));
           return;
         }
-        startCountdown(data.chat_name, data.remaining_seconds);
-        mountTurnstile();
+        if (startCountdown(data.chat_name, data.remaining_seconds, reqStartedAt)) {
+          mountTurnstile();
+        }
       } catch (_err) {
         hideWidget();
         setStatus(T.networkErr, "err");
