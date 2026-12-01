@@ -17,7 +17,7 @@ from log import logger
 logger = logger.bind(name="VerifyWeb")
 
 TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
-INIT_DATA_MAX_AGE_SECONDS = 90
+INIT_DATA_MAX_AGE_SECONDS = 210
 VALIDATOR_ID_LEN = 8
 VERIFY_HTML_PATH = Path(__file__).resolve().parent.parent / "web" / "verify.html"
 SITE_KEY_PLACEHOLDER = "__TURNSTILE_SITE_KEY__"
