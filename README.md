@@ -2,7 +2,7 @@
 
 # 🛡️ Telegramの风纪委员
 
-**简单实用的 Telegram 入群验证 Bot**
+**行为驱动的 Telegram 群组验证与防广告 Bot**
 
 [![Telegram](https://img.shields.io/badge/Telegram-@Shirai__Kuroko__Bot-26A5E4?logo=telegram&logoColor=white)](https://t.me/Shirai_Kuroko_Bot)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -19,90 +19,60 @@
 
 ## ✨ 功能
 
-- 🧩 **入群验证**: 新成员先被禁言, 默认等 🥵 变成 😀 后点击完成验证; 配置 Cloudflare Turnstile 后自动切换为群内直开 Telegram Mini App 人机验证; 超时或点错会被临时踢出 1 分钟, 管理员也可以点 ✅ / ❎ 手动处理
-- 🏷️ **失败标记**: 验证失败或超时的用户会被标记 30 天, 期间发的消息会被自动删除, 直到重新验证通过
-- 🔨 **群友协助击落**: 入群满 30 天的成员可以用 `/kick` 处理新进群的广告号, Bot 会封禁对方, 并清理最近 100 条消息里该用户发的内容
-- 🚨 **防轰炸模式**: 检测到异常入群时自动开启, 期间新成员会被静默踢出, 不再发验证消息刷屏
-- 🧠 **外部行为风控**: 可选接入自建风控服务, 上报脱敏验证行为事件, 按回调结果放行、二次挑战或拒绝; 风控规则、设备指纹和分数不进入开源 bot
-- 🧹 **自动清理**: 自动删除入群 / 退群的服务消息和游客 Bot 的消息
-- 💾 **状态持久化**: 验证会话存在 Redis 里, Bot 重启后会继续未完成的验证
+- 🧩 **入群验证**: 内置表情按钮、Turnstile Mini App 与外部行为风控三档可选
+- 💬 **评论区验证**: 频道未入群评论者原地验证, 单次通过全局 30 天免验
+- 🚨 **防轰炸**: 突发入群自动静默拦截, 慢滴渗透自动触发强制挑战
+- 🔨 **群友击落**: 入群满 30 天成员可用 `/kick` 协助封禁新号并清屏
+- 🧹 **群面净化**: 自动清理服务消息、30 天失败标记发言与新号游客 Bot 调用
+
+## 🏗️ 架构
+
+开源端专注会话、权限与处置, 可选接入官方托管风控服务 (`verify.telekit.org`), 外部异常时自动回退内置按钮验证
+
+```mermaid
+flowchart LR
+    TG["Telegram 群组 / 评论区"] <-->|MTProto| BOT["judgment-bot (开源执行端)"]
+    BOT <--> REDIS[("Redis 7")]
+    BOT -.->|默认 / 故障降级| LOCAL["表情按钮 / Turnstile"]
+    BOT <-->|可选接入| RISK["官方行为风控服务<br/>verify.telekit.org"]
+```
 
 ## 📖 指令
 
-| 指令 | 使用者 | 说明 |
+| 指令 | 权限 | 说明 |
 | --- | --- | --- |
-| `/kick` | 群友 / 管理员 | 回复广告消息使用, 击落发送者; 回复频道消息时封禁该频道（仅管理员） |
-| `/unban <@用户名 \| ID>` | 管理员 | 解封用户, 并私聊通知对方 |
-| `/raid [on \| off]` | 管理员 | 查看防轰炸模式状态和统计 / 手动开启 / 关闭 |
+| `/kick` | 老群友 / 管理员 | 回复广告封禁发送者并清理近 100 条消息; 回复频道消息封禁频道 (仅管理员) |
+| `/unban <@用户名 \| ID>` | 管理员 | 解封用户并私聊通知 |
+| `/raid [on \| off]` | 管理员 | 查看防轰炸统计, 或手动开关 |
 | `/start` · `/help` | 所有人 | 查看指令列表 |
 
 <details>
-<summary><b>🔨 /kick 使用限制</b></summary>
+<summary><b>触发规则与限制</b></summary>
 
 <br>
 
-- 发起人需要入群满 30 天, 目标需要入群未满 30 天
-- 冷却时间按发起人的入群天数分档, 入群越久冷却越短: 
-
-  | 发起人入群天数 | 冷却时间 |
-  | --- | --- |
-  | ≥ 90 天 | 1 分钟 |
-  | ≥ 60 天 | 30 分钟 |
-  | ≥ 30 天 | 1 小时 |
-
-- 管理员不受以上限制, 可以直接击落
-
-</details>
-
-<details>
-<summary><b>🚨 防轰炸模式规则</b></summary>
-
-<br>
-
-| | 条件 |
-| --- | --- |
-| **自动开启** | 5 分钟内进群 ≥ 15 人, 且已出结果的 ≥ 10 人中通过率 ≤ 20%; **或** 1 分钟内进群 ≥ 20 人 |
-| **开启期间** | 新成员被静默临时踢出 1 分钟, 并清理进行中的验证; 开启时群内发一条提示 |
-| **自动关闭** | 已开启 ≥ 10 分钟, 且 5 分钟内进群 < 5 人 |
-| **手动模式** | `/raid on` 开启后不会自动关闭, 需要 `/raid off` 手动关闭 |
-
-</details>
-
-<details>
-<summary><b>🧠 外部风控模式</b></summary>
-
-<br>
-
-| 模式 | 行为 |
-| --- | --- |
-| `off` | 不上报风控事件, 不启用外部验证链路 |
-| `shadow` | 正常上报和评分, 但无论风控结果如何都放行, 用于观察误判 |
-| `challenge_only` | 高风险不直接拒绝, 降级为二次交互挑战 |
-| `enforce` | 严格按风控结果放行、二次挑战或拒绝 |
-
-风控模式通过 `RISK_MODE` 环境变量全局配置。慢滴进群异常时 bot 只给风控事件打强制挑战标记, 不直接踢人。bot 每 10 秒同时探测风控 `/v1/health` 和 Mini App 页面; 接口、网页不可用或事件上报熔断时, 新成员验证会临时回退到本地按钮验证, 进行中的 Mini App 会话也会自动改成按钮验证, 避免闭源服务故障堵住入群。
+- **`/kick`**: 发起人需入群 ≥ 30 天, 目标 < 30 天; 冷却按资历分档 (≥ 90 天 1 分钟 / ≥ 60 天 30 分钟 / ≥ 30 天 1 小时), 管理员无限制
+- **突发防轰炸**: 5 分钟进群 ≥ 15 且通过率 ≤ 20%, 或 1 分钟进群 ≥ 20 自动开启; 持续 ≥ 10 分钟且近 5 分钟 < 5 人自动关闭
+- **慢滴识别**: 60 分钟进群 ≥ 20 且通过率 ≤ 15% 时标记强制挑战, 近 30 分钟 < 5 人自动解除
+- **评论区验证**: 限时 30 秒, 超时删评论, 同群连续 5 次失败封禁; 本群成员与频道管理员免验
 
 </details>
 
 ## 🚀 快速开始
 
-**1. 创建 Bot**: 通过 [@BotFather](https://t.me/BotFather) 创建 Bot, 拿到 `BOT_TOKEN`; 在 [my.telegram.org](https://my.telegram.org) 获取 `API_ID` 和 `API_HASH`
-
-**2. 拉进群并授权**: 把 Bot 设为群管理员, 至少给 **封禁用户** 和 **删除消息** 两项权限; 需要识别频道管理员时, 还要把 Bot 设为关联频道管理员
-
-**3. 配置并启动**
+1. 在 [@BotFather](https://t.me/BotFather) 获取 `BOT_TOKEN`, 在 [my.telegram.org](https://my.telegram.org) 获取 `API_ID` 与 `API_HASH`
+2. 将 Bot 设为群管理员 (授予 **封禁用户**、**删除消息**; 需识别频道管理员时同步授权关联频道)
+3. 填写配置并启动:
 
 ```shell
-cp .env.example .env   # 填写配置, 见下方说明
+cp .env.example .env
 docker compose up -d
 ```
 
 <details>
-<summary>不用 Docker? 从源码运行</summary>
+<summary>从源码运行 (Python 3.12+ / uv / Redis)</summary>
 
 <br>
-
-需要 Python 3.12+、[uv](https://docs.astral.sh/uv/), 以及一个可用的 Redis
 
 ```shell
 uv sync
@@ -117,52 +87,27 @@ uv run bot.py
 | --- | --- | --- |
 | `API_ID` | Telegram API ID | **必填** |
 | `API_HASH` | Telegram API Hash | **必填** |
-| `BOT_TOKEN` | BotFather 给的 Bot Token | **必填** |
-| `BOT_PROXY` | 代理地址, 海外服务器一般不用填 | 空 |
-| `REDIS_HOST` | Redis 地址 | `localhost` |
-| `REDIS_PORT` | Redis 端口 | `6379` |
-| `REDIS_PASSWORD` | Redis 密码 | 空 |
-| `DEBUG` | 设为 `true` 输出调试日志 | `false` |
-| `TURNSTILE_SITE_KEY` | Cloudflare Turnstile Site Key, 与 Secret Key 同时配置时启用 Mini App 验证 | 空 |
-| `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key | 空 |
-| `TURNSTILE_HOSTNAME` | 校验 Turnstile 返回的域名, 留空则不限制 | 空 |
-| `VERIFY_WEB_HOST` | 内嵌验证页 HTTP 监听地址 | `0.0.0.0` |
-| `VERIFY_WEB_PORT` | 内嵌验证页和风控回调 HTTP 监听端口 | `8080` |
-| `RISK_API_URL` | 外部行为风控服务地址, 留空关闭 | 空 |
-| `RISK_BOT_ID` | 调用风控服务时使用的实例标识 | `judgment-bot` |
-| `RISK_KEY_VERSION` | 风控签名密钥版本 | `v1` |
-| `RISK_API_SECRET` | 风控服务共享 HMAC 密钥 | 空 |
-| `RISK_MODE` | 全局风控模式: `off` / `shadow` / `challenge_only` / `enforce` | `off` |
-
-> [!TIP]
-> 用 `docker compose` 部署时, Redis 配置会自动注入, 一般不需要改。仅使用 bot 内嵌 Turnstile 验证时, 才需要将 `VERIFY_WEB_PORT` 通过反向代理暴露为 HTTPS 域名, 并在 `@BotFather` 的 `Bot Settings -> Configure Mini App` 中填入该域名。接入外部风控时, Mini App 域名应指向外部风控服务, bot 只发送 `rid`、用户/群 ID、时间戳和验证结果等脱敏事件, 不发送 IP、设备指纹或消息内容; 风控回调端口应限制在内网访问。
-
-## 💬 FAQ
+| `BOT_TOKEN` | BotFather Token | **必填** |
 
 <details>
-<summary><b>为什么不用更严格的入群验证?</b></summary>
+<summary><b>可选配置 (代理 / Redis / Turnstile / 外部风控)</b></summary>
 
 <br>
 
-再严格的验证也拦不住真人广告号; 而机器人广告号, 用简单的验证就能有效拦住
+| 变量 | 说明 | 默认值 |
+| --- | --- | --- |
+| `BOT_PROXY` | 代理地址 (兼容 `PROXY`) | 空 |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | Redis 连接 (`docker compose` 自动注入) | `localhost` / `6379` / 空 |
+| `DEBUG` | 调试日志 (`true` / `false`) | `false` |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | 同时配置启用内嵌 Mini App 验证 | 空 |
+| `TURNSTILE_HOSTNAME` | 校验 Turnstile 返回域名 | 空 |
+| `VERIFY_WEB_HOST` / `VERIFY_WEB_PORT` | 内置验证页与风控回调监听地址/端口 | `0.0.0.0` / `8080` |
+| `RISK_API_URL` / `RISK_API_SECRET` | 官方风控服务 (`https://verify.telekit.org`) 与分配的密钥 | 空 |
+| `RISK_BOT_ID` / `RISK_KEY_VERSION` | 实例标识与密钥版本 | `judgment-bot` / `v1` |
+| `RISK_MODE` | `off` 关闭 / `shadow` 观测 / `challenge_only` 二次挑战 / `enforce` 强制执行 | `off` |
 
-</details>
-
-<details>
-<summary><b>为什么不做聊天内容审查?</b></summary>
-
-<br>
-
-内容审查容易误伤正常群友, 尤其是玩梗、抽象或者语境复杂的消息
-
-</details>
-
-<details>
-<summary><b>广告号太多处理不过来怎么办?</b></summary>
-
-<br>
-
-入群满 30 天的群友可以用 `/kick` 帮忙处理; 遇到批量进群刷屏, 防轰炸模式会自动开启
+- 内嵌 Turnstile 需将 `VERIFY_WEB_PORT` 反代为 HTTPS 并在 `@BotFather` 配置 Mini App 域名
+- 接入官方风控需将 `RISK_API_URL` 与 `@BotFather` Mini App 域名均设为 `https://verify.telekit.org`
 
 </details>
 

@@ -2,7 +2,7 @@
 
 # 🛡️ Telegramの风纪委员
 
-**シンプルで実用的な Telegram 入室認証 Bot**
+**行動検知ベースの Telegram グループ認証・スパム対策 Bot**
 
 [![Telegram](https://img.shields.io/badge/Telegram-@Shirai__Kuroko__Bot-26A5E4?logo=telegram&logoColor=white)](https://t.me/Shirai_Kuroko_Bot)
 [![Python](https://img.shields.io/badge/Python-3.12+-3776AB?logo=python&logoColor=white)](https://www.python.org/)
@@ -22,73 +22,60 @@
 
 ## ✨ 機能
 
-- 🧩 **入室認証**：新メンバーはまずミュートされ、デフォルトでは 🥵 が 😀 に変わってからクリックすると認証完了。Cloudflare Turnstile を設定すると、グループ内から直接開く Telegram Mini App の人間認証に自動で切り替わります。タイムアウトや早押しの場合は 1 分間キックされます。管理者は ✅ / ❎ で手動処理も可能
-- 🏷️ **失敗マーク**：認証に失敗またはタイムアウトしたユーザーは 30 日間マークされ、再認証に通るまで投稿は自動削除されます
-- 🔨 **メンバーによるキック**：参加から 30 日以上のメンバーは `/kick` で新規参加のスパムアカウントを処理できます。Bot は対象を BAN し、直近 100 件の中からその投稿を削除します
-- 🚨 **荒らし対策モード**：異常な参加を検知すると自動で有効化。新メンバーは無言でキックされ、認証メッセージでチャットが埋まるのを防ぎます
-- 🧹 **自動クリーンアップ**：入退室のサービスメッセージとゲスト Bot のメッセージを自動削除
-- 💾 **状態の永続化**：認証セッションは Redis に保存され、再起動後も途中の認証を続行します
+- 🧩 **入室認証**：内蔵絵文字ボタン、Turnstile Mini App、外部行動リスク制御の 3 段階から選択可能
+- 💬 **コメント欄認証**：未参加のチャンネルコメント投稿者をその場で認証、通過後は全グループで 30 日間免除
+- 🚨 **荒らし対策**：急激な参加には無言キックで対処、緩やかな侵入には強制チャレンジを自動付与
+- 🔨 **メンバーによるキック**：参加 30 日以上のメンバーが `/kick` で新規スパムを BAN し直近投稿を一括削除
+- 🧹 **自動クリーンアップ**：入退室メッセージ、30 日失敗マーク付き発言、新規メンバーのゲスト Bot 呼び出しを自動削除
+
+## 🏗️ アーキテクチャ
+
+オープンソース側はセッション・権限・処分に特化し、公式ホスティングのリスク制御サービス（`verify.telekit.org`）を任意で連携可能。障害時は自動で内蔵ボタン認証へフォールバックします。
+
+```mermaid
+flowchart LR
+    TG["Telegram グループ / コメント欄"] <-->|MTProto| BOT["judgment-bot (オープンソース実行側)"]
+    BOT <--> REDIS[("Redis 7")]
+    BOT -.->|標準 / フォールバック| LOCAL["絵文字ボタン / Turnstile"]
+    BOT <-->|任意連携| RISK["公式行動リスク制御サービス<br/>verify.telekit.org"]
+```
 
 ## 📖 コマンド
 
-| コマンド | 使用者 | 説明 |
+| コマンド | 権限 | 説明 |
 | --- | --- | --- |
-| `/kick` | メンバー / 管理者 | スパムメッセージに返信して送信者をキック。チャンネルのメッセージに返信するとそのチャンネルを BAN（管理者のみ） |
-| `/unban <@ユーザー名 \| ID>` | 管理者 | BAN を解除し、本人に個別チャットで通知 |
-| `/raid [on \| off]` | 管理者 | 荒らし対策モードの状態と統計を表示 / 手動で有効化 / 無効化 |
+| `/kick` | 古参メンバー / 管理者 | スパムに返信して BAN と直近 100 件からの投稿削除、チャンネル投稿への返信はチャンネルを BAN（管理者のみ） |
+| `/unban <@ユーザー名 \| ID>` | 管理者 | BAN 解除と DM 通知 |
+| `/raid [on \| off]` | 管理者 | 荒らし対策の統計表示、または手動切替 |
 | `/start` · `/help` | 全員 | コマンド一覧を表示 |
 
 <details>
-<summary><b>🔨 /kick の制限</b></summary>
+<summary><b>ルールと制限</b></summary>
 
 <br>
 
-- 実行者は参加から 30 日以上、対象は参加から 30 日未満である必要があります
-- クールダウンは実行者の参加日数で決まり、長いほど短くなります：
-
-  | 実行者の参加日数 | クールダウン |
-  | --- | --- |
-  | ≥ 90 日 | 1 分 |
-  | ≥ 60 日 | 30 分 |
-  | ≥ 30 日 | 1 時間 |
-
-- 管理者はこれらの制限を受けず、直接キックできます
-
-</details>
-
-<details>
-<summary><b>🚨 荒らし対策モードのルール</b></summary>
-
-<br>
-
-| | 条件 |
-| --- | --- |
-| **自動で有効化** | 5 分間に 15 人以上が参加し、結果が出た 10 人以上の通過率が 20% 以下、**または** 1 分間に 20 人以上が参加 |
-| **有効中** | 新メンバーを 1 分間無言でキックし、進行中の認証を片付けます。有効化時にグループへ通知を 1 件投稿 |
-| **自動で無効化** | 有効化から 10 分以上経過し、直近 5 分間の参加が 5 人未満 |
-| **手動モード** | `/raid on` で有効化した場合は自動で無効にならず、`/raid off` で無効化します |
+- **`/kick`**：実行者は参加 30 日以上・対象は 30 日未満。クールダウンは在籍日数別（90 日以上 1 分 / 60 日以上 30 分 / 30 日以上 1 時間）、管理者は制限なし
+- **突発荒らし対策**：5 分で 15 人以上かつ通過率 20% 以下、または 1 分で 20 人以上で自動開始。10 分以上経過かつ直近 5 分が 5 人未満で自動終了
+- **スロードリップ検知**：60 分で 20 人以上かつ通過率 15% 以下で強制チャレンジ付与、直近 30 分が 5 人未満で自動解除
+- **コメント欄認証**：制限時間 30 秒、タイムアウトで削除、同一グループで 5 回連続失敗すると BAN。グループメンバーとチャンネル管理者は免除
 
 </details>
 
 ## 🚀 クイックスタート
 
-**1. Bot を作成**：[@BotFather](https://t.me/BotFather) で Bot を作成して `BOT_TOKEN` を取得し、[my.telegram.org](https://my.telegram.org) で `API_ID` と `API_HASH` を取得
-
-**2. グループに追加して権限を付与**：Bot をグループ管理者にし、少なくとも **ユーザーの BAN** と **メッセージの削除** の権限を与えます。チャンネル管理者を認識する場合は、関連チャンネルの管理者にも追加してください
-
-**3. 設定して起動**
+1. [@BotFather](https://t.me/BotFather) で `BOT_TOKEN`、[my.telegram.org](https://my.telegram.org) で `API_ID` と `API_HASH` を取得
+2. Bot をグループ管理者に追加（**ユーザーの追放**・**メッセージの削除**権限。チャンネル管理者を自動免除する場合は連携チャンネルの管理者にも追加）
+3. 設定して起動：
 
 ```shell
-cp .env.example .env   # 下記の設定を記入
+cp .env.example .env
 docker compose up -d
 ```
 
 <details>
-<summary>Docker を使わない場合（ソースから実行）</summary>
+<summary>ソースから実行 (Python 3.12+ / uv / Redis)</summary>
 
 <br>
-
-Python 3.12+、[uv](https://docs.astral.sh/uv/)、稼働中の Redis が必要です
 
 ```shell
 uv sync
@@ -103,47 +90,27 @@ uv run bot.py
 | --- | --- | --- |
 | `API_ID` | Telegram API ID | **必須** |
 | `API_HASH` | Telegram API Hash | **必須** |
-| `BOT_TOKEN` | BotFather で発行した Bot Token | **必須** |
-| `BOT_PROXY` | プロキシ URL、海外サーバーでは通常不要 | 空 |
-| `REDIS_HOST` | Redis のホスト | `localhost` |
-| `REDIS_PORT` | Redis のポート | `6379` |
-| `REDIS_PASSWORD` | Redis のパスワード | 空 |
-| `DEBUG` | `true` でデバッグログを出力 | `false` |
-| `TURNSTILE_SITE_KEY` | Cloudflare Turnstile Site Key（Secret Key と両方設定すると Mini App 認証を有効化） | 空 |
-| `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key | 空 |
-| `TURNSTILE_HOSTNAME` | Turnstile 検証結果のホスト名を照合（任意） | 空 |
-| `VERIFY_WEB_HOST` | 内蔵認証ページの HTTP リッスンホスト | `0.0.0.0` |
-| `VERIFY_WEB_PORT` | 内蔵認証ページの HTTP リッスンポート | `8080` |
-
-> [!TIP]
-> `docker compose` でデプロイする場合、Redis の設定は自動で注入されるため通常は変更不要です。Turnstile 認証を使う場合は、`VERIFY_WEB_PORT` を HTTPS リバースプロキシ経由で公開し、`@BotFather` の `Bot Settings -> Configure Mini App` にその URL を設定してください。
-
-## 💬 FAQ
+| `BOT_TOKEN` | BotFather のトークン | **必須** |
 
 <details>
-<summary><b>なぜもっと厳しい認証にしないのですか？</b></summary>
+<summary><b>任意設定 (プロキシ / Redis / Turnstile / 外部リスク制御)</b></summary>
 
 <br>
 
-どれだけ厳しくしても人間のスパマーは防げません。一方、スパム Bot はシンプルな認証で十分に防げます。
+| 変数 | 説明 | デフォルト |
+| --- | --- | --- |
+| `BOT_PROXY` | プロキシ URL（`PROXY` 互換） | 空 |
+| `REDIS_HOST` / `REDIS_PORT` / `REDIS_PASSWORD` | Redis 接続（`docker compose` では自動設定） | `localhost` / `6379` / 空 |
+| `DEBUG` | デバッグログ（`true` / `false`） | `false` |
+| `TURNSTILE_SITE_KEY` / `TURNSTILE_SECRET_KEY` | 両方設定すると内蔵 Mini App 認証を有効化 | 空 |
+| `TURNSTILE_HOSTNAME` | Turnstile のドメイン検証 | 空 |
+| `VERIFY_WEB_HOST` / `VERIFY_WEB_PORT` | 内蔵 Web・コールバックの待受アドレス/ポート | `0.0.0.0` / `8080` |
+| `RISK_API_URL` / `RISK_API_SECRET` | 公式サービス（`https://verify.telekit.org`）と発行シークレット | 空 |
+| `RISK_BOT_ID` / `RISK_KEY_VERSION` | インスタンス ID とキーバージョン | `judgment-bot` / `v1` |
+| `RISK_MODE` | `off` / `shadow` / `challenge_only` / `enforce` | `off` |
 
-</details>
-
-<details>
-<summary><b>なぜ投稿内容の審査をしないのですか？</b></summary>
-
-<br>
-
-内容の審査は普通のメンバーを巻き込みやすく、特にネタや文脈に依存するメッセージで誤判定が起きがちです。
-
-</details>
-
-<details>
-<summary><b>スパムが多すぎて対応しきれない場合は？</b></summary>
-
-<br>
-
-参加から 30 日以上のメンバーが `/kick` で手伝えます。大量参加による荒らしには荒らし対策モードが自動で有効になります。
+- 内蔵 Turnstile 利用時は `VERIFY_WEB_PORT` を HTTPS で公開し、`@BotFather` の Mini App に設定
+- 公式リスク制御連携時は `RISK_API_URL` と `@BotFather` の Mini App URL の両方に `https://verify.telekit.org` を設定
 
 </details>
 
