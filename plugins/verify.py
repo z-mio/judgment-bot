@@ -669,6 +669,16 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
     await save_session(session)
     await emit_risk_event("prompt_sent", session)
 
+    # 保存后立即复核外部可用性, 关闭「故障扫描时会话尚未保存」的竞态窗口:
+    # 扫描先于保存发生时这里的复核兜底, 扫描晚于保存发生时扫描自身可见
+    if (
+        session.mode == MODE_TURNSTILE
+        and miniapp_via_risk()
+        and not risk_client.available
+        and await downgrade_miniapp_session_to_easy(client, session)
+    ):
+        return
+
     if session.mode == MODE_TURNSTILE:
         schedule_turnstile_prompt_deletion(client, session, int(time.time()))
         logger.info(
@@ -831,9 +841,7 @@ async def restore_verify_sessions(client: Client) -> None:
         if session.state != STATE_WAITING_CLICK:
             continue
 
-        external_risk_active = risk_client.available and global_risk_mode() != "off"
-        miniapp_enabled = bs.turnstile_enabled or external_risk_active
-        if session.mode == MODE_TURNSTILE and not miniapp_enabled:
+        if session.mode == MODE_TURNSTILE and not miniapp_available():
             if await downgrade_miniapp_session_to_easy(client, session):
                 resumed += 1
             continue
@@ -880,9 +888,20 @@ async def downgrade_miniapp_session_to_easy(client: Client, session: VerifySessi
     return True
 
 
+def miniapp_via_risk() -> bool:
+    """Mini App 指向外部风控服务时, 网页可用性取决于风控服务而非本地 Turnstile 密钥。"""
+    return risk_client.configured and global_risk_mode() != "off"
+
+
+def miniapp_available() -> bool:
+    if miniapp_via_risk():
+        return risk_client.available
+    return bs.turnstile_enabled
+
+
 async def degrade_active_miniapp_sessions(client: Client) -> None:
     """风控服务故障时, 不放弃用户, 将进行中的外部验证改为本地按钮。"""
-    if bs.turnstile_enabled:
+    if not miniapp_via_risk():
         return
     changed = 0
     async for key in rc.scan_iter(match="[0-9a-f]" * 8, count=100):
@@ -1032,6 +1051,32 @@ async def finish_session_with_grant(
         await save_session(current)
         session.state = STATE_PASSED
         return context, "ok"
+
+
+async def finish_session_with_deny(
+    client: Client, session: VerifySession
+) -> str:
+    """在会话锁内执行临时踢出并置为失败; 踢出失败时保留等待态, 回调可重试。"""
+    async with SESSION_LOCKS[session.validator_id]:
+        current = await load_session(session.validator_id)
+        if (
+            not current
+            or current.rid != session.rid
+            or current.state != STATE_WAITING_CLICK
+        ):
+            return "expired"
+        try:
+            await temp_ban(client, current.chat_id, current.user_id)
+        except Exception:
+            logger.exception(
+                f"风控拒绝临时踢出失败: user_id={current.user_id} | "
+                f"chat_id={current.chat_id} | rid={current.rid}"
+            )
+            return "execution_failed"
+        current.state = STATE_FAILED
+        await save_session(current)
+        session.state = STATE_FAILED
+        return "ok"
 
 
 async def check_turnstile_session(
@@ -1305,17 +1350,14 @@ async def handle_risk_decision(client: Client, payload: dict[str, Any]) -> dict[
         )
         return {"ok": True, "code": "ok", "action": action}
 
-    if not await finish_session(session, STATE_FAILED):
+    deny_status = await finish_session_with_deny(client, session)
+    if deny_status == "expired":
         return {"ok": False, "code": "expired", "action": "expired"}
+    if deny_status != "ok":
+        return {"ok": False, "code": "execution_failed", "action": "error"}
 
     await record_verify_result(session.chat_id, session.rid, passed=False)
     await mark_verify_failed(session.chat_id, session.user_id)
-    try:
-        await temp_ban(client, session.chat_id, session.user_id)
-    except Exception:
-        logger.exception(
-            f"风控拒绝临时踢出失败: user_id={user_id} | chat_id={chat_id} | rid={rid}"
-        )
     context = await init_context(client, session)
     if context:
         task = asyncio.create_task(end_text(client, context, "验证未通过"))
@@ -1469,11 +1511,9 @@ async def verify(client: Client, event: ChatMemberUpdated) -> None:
     if not user:
         return
 
-    verify_mode: VerifyMode = MODE_EASY
-    if bs.turnstile_enabled:
-        verify_mode = MODE_TURNSTILE
-    elif risk_client.available and global_risk_mode() != "off":
-        verify_mode = MODE_TURNSTILE
+    verify_mode: VerifyMode = (
+        MODE_TURNSTILE if miniapp_available() else MODE_EASY
+    )
     session = VerifySession.create(chat_id, user.id, mode=verify_mode)
     try:
         await raid_guard_manager.record_join(chat_id, user.id)
