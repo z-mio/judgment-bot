@@ -382,6 +382,11 @@
           showAction(T.retryBtn, resetWidget);
           return;
         }
+        if (data.code === "execution_failed" || data.code === "server_not_ready") {
+          setStatus(T.networkErr, "err");
+          showAction(T.retryBtn, resetWidget);
+          return;
+        }
         showTerminalError(mapErrorCode(data.code));
       } catch (_err) {
         setStatus(T.networkErr, "err");

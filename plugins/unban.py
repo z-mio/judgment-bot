@@ -17,6 +17,7 @@ from plugins.helpers import (
     reply_and_delete,
 )
 from plugins.verify import clear_verify_failed
+from services.risk_client import risk_client
 
 logger = logger.bind(name="Unban")
 
@@ -76,6 +77,13 @@ async def unban(cli: Client, msg: Message) -> None:
 
         await cli.unban_chat_member(chat_id, target_id)
         await clear_verify_failed(chat_id, target_id)
+        await risk_client.feedback(
+            "false_positive",
+            user_id=target_id,
+            chat_id=chat_id,
+            actor_type="admin",
+            actor_id=msg.from_user.id if msg.from_user else None,
+        )
         logger.info(
             f"已解封: {unban_user.full_name or unban_user.id} | user_id={target_id} | "
             f"chat_id={chat_id} | 操作人={operator}"

@@ -23,6 +23,7 @@
 - 🏷️ **失败标记**: 验证失败或超时的用户会被标记 30 天, 期间发的消息会被自动删除, 直到重新验证通过
 - 🔨 **群友协助击落**: 入群满 30 天的成员可以用 `/kick` 处理新进群的广告号, Bot 会封禁对方, 并清理最近 100 条消息里该用户发的内容
 - 🚨 **防轰炸模式**: 检测到异常入群时自动开启, 期间新成员会被静默踢出, 不再发验证消息刷屏
+- 🧠 **外部行为风控**: 可选接入自建风控服务, 上报脱敏验证行为事件, 按回调结果放行、二次挑战或拒绝; 风控规则、设备指纹和分数不进入开源 bot
 - 🧹 **自动清理**: 自动删除入群 / 退群的服务消息和游客 Bot 的消息
 - 💾 **状态持久化**: 验证会话存在 Redis 里, Bot 重启后会继续未完成的验证
 
@@ -64,6 +65,22 @@
 | **开启期间** | 新成员被静默临时踢出 1 分钟, 并清理进行中的验证; 开启时群内发一条提示 |
 | **自动关闭** | 已开启 ≥ 10 分钟, 且 5 分钟内进群 < 5 人 |
 | **手动模式** | `/raid on` 开启后不会自动关闭, 需要 `/raid off` 手动关闭 |
+
+</details>
+
+<details>
+<summary><b>🧠 外部风控模式</b></summary>
+
+<br>
+
+| 模式 | 行为 |
+| --- | --- |
+| `off` | 不上报风控事件, 不启用外部验证链路 |
+| `shadow` | 正常上报和评分, 但无论风控结果如何都放行, 用于观察误判 |
+| `challenge_only` | 高风险不直接拒绝, 降级为二次交互挑战 |
+| `enforce` | 严格按风控结果放行、二次挑战或拒绝 |
+
+风控模式通过 `RISK_MODE` 环境变量全局配置。慢滴进群异常时 bot 只给风控事件打强制挑战标记, 不直接踢人。bot 每 10 秒同时探测风控 `/v1/health` 和 Mini App 页面; 接口、网页不可用或事件上报熔断时, 新成员验证会临时回退到本地按钮验证, 进行中的 Mini App 会话也会自动改成按钮验证, 避免闭源服务故障堵住入群。
 
 </details>
 
@@ -110,10 +127,15 @@ uv run bot.py
 | `TURNSTILE_SECRET_KEY` | Cloudflare Turnstile Secret Key | 空 |
 | `TURNSTILE_HOSTNAME` | 校验 Turnstile 返回的域名, 留空则不限制 | 空 |
 | `VERIFY_WEB_HOST` | 内嵌验证页 HTTP 监听地址 | `0.0.0.0` |
-| `VERIFY_WEB_PORT` | 内嵌验证页 HTTP 监听端口 | `8080` |
+| `VERIFY_WEB_PORT` | 内嵌验证页和风控回调 HTTP 监听端口 | `8080` |
+| `RISK_API_URL` | 外部行为风控服务地址, 留空关闭 | 空 |
+| `RISK_BOT_ID` | 调用风控服务时使用的实例标识 | `judgment-bot` |
+| `RISK_KEY_VERSION` | 风控签名密钥版本 | `v1` |
+| `RISK_API_SECRET` | 风控服务共享 HMAC 密钥 | 空 |
+| `RISK_MODE` | 全局风控模式: `off` / `shadow` / `challenge_only` / `enforce` | `off` |
 
 > [!TIP]
-> 用 `docker compose` 部署时, Redis 配置会自动注入, 一般不需要改。启用 Turnstile 验证时, 需将 `VERIFY_WEB_PORT` 通过反向代理暴露为 HTTPS 域名, 并在 `@BotFather` 的 `Bot Settings -> Configure Mini App` 中填入该域名。
+> 用 `docker compose` 部署时, Redis 配置会自动注入, 一般不需要改。仅使用 bot 内嵌 Turnstile 验证时, 才需要将 `VERIFY_WEB_PORT` 通过反向代理暴露为 HTTPS 域名, 并在 `@BotFather` 的 `Bot Settings -> Configure Mini App` 中填入该域名。接入外部风控时, Mini App 域名应指向外部风控服务, bot 只发送 `rid`、用户/群 ID、时间戳和验证结果等脱敏事件, 不发送 IP、设备指纹或消息内容; 风控回调端口应限制在内网访问。
 
 ## 💬 FAQ
 

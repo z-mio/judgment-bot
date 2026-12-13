@@ -13,12 +13,14 @@ import aiohttp
 from aiohttp import web
 
 from log import logger
+from services.risk_client import verify_signed_request
 
 logger = logger.bind(name="VerifyWeb")
 
 TURNSTILE_SITEVERIFY_URL = "https://challenges.cloudflare.com/turnstile/v0/siteverify"
 INIT_DATA_MAX_AGE_SECONDS = 210
 VALIDATOR_ID_LEN = 8
+RID_LEN = 11
 VERIFY_HTML_PATH = Path(__file__).resolve().parent.parent / "web" / "verify.html"
 SITE_KEY_PLACEHOLDER = "__TURNSTILE_SITE_KEY__"
 
@@ -48,13 +50,14 @@ class VerifyPassResult:
 
 SessionCheckHandler = Callable[[str, str, int, bool], Awaitable[SessionCheckResult]]
 VerifyPassHandler = Callable[[str, str, int], Awaitable[VerifyPassResult]]
+RiskDecisionHandler = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
 def parse_start_param(start_param: str) -> tuple[str, str] | None:
-    if len(start_param) <= VALIDATOR_ID_LEN:
+    if len(start_param) < VALIDATOR_ID_LEN + RID_LEN:
         return None
     validator_id = start_param[:VALIDATOR_ID_LEN]
-    rid = start_param[VALIDATOR_ID_LEN:]
+    rid = start_param[VALIDATOR_ID_LEN : VALIDATOR_ID_LEN + RID_LEN]
     if not all(c in "0123456789abcdef" for c in validator_id):
         return None
     return validator_id, rid
@@ -231,6 +234,9 @@ class VerifyWebServer:
         expected_hostname: str | None,
         on_check_session: SessionCheckHandler,
         on_verify_pass: VerifyPassHandler,
+        on_risk_decision: RiskDecisionHandler | None = None,
+        risk_api_secret: str | None = None,
+        risk_key_version: str = "v1",
     ) -> None:
         self._host = host
         self._port = port
@@ -240,6 +246,9 @@ class VerifyWebServer:
         self._expected_hostname = expected_hostname
         self._on_check_session = on_check_session
         self._on_verify_pass = on_verify_pass
+        self._on_risk_decision = on_risk_decision
+        self._risk_api_secret = risk_api_secret
+        self._risk_key_version = risk_key_version
         self._html = render_verify_html(site_key)
         self._runner: web.AppRunner | None = None
         self._http_session: aiohttp.ClientSession | None = None
@@ -250,6 +259,7 @@ class VerifyWebServer:
         app.router.add_get("/", self._handle_index)
         app.router.add_post("/api/session", self._handle_session)
         app.router.add_post("/api/verify", self._handle_verify)
+        app.router.add_post("/internal/v1/verify-decision", self._handle_risk_decision)
         return app
 
     async def start(self) -> None:
@@ -291,6 +301,36 @@ class VerifyWebServer:
         except Exception:
             return None
         return body if isinstance(body, dict) else None
+
+    async def _handle_risk_decision(self, request: web.Request) -> web.Response:
+        if not self._on_risk_decision or not self._risk_api_secret:
+            return web.json_response({"ok": False, "code": "not_configured"}, status=404)
+        body = await request.read()
+        valid, code = await verify_signed_request(
+            request.method,
+            request.path,
+            request.headers,
+            body,
+            secret=self._risk_api_secret,
+            key_version=self._risk_key_version,
+            nonce_prefix="in",
+        )
+        if not valid:
+            return web.json_response({"ok": False, "code": code}, status=401)
+        try:
+            payload = json.loads(body)
+        except Exception:
+            return web.json_response({"ok": False, "code": "invalid_json"}, status=400)
+        if not isinstance(payload, dict):
+            return web.json_response({"ok": False, "code": "invalid_request"}, status=400)
+        result = await self._on_risk_decision(payload)
+        if result.get("ok"):
+            status = 200
+        elif result.get("code") in {"expired", "invalid_request"}:
+            status = 410
+        else:
+            status = 500
+        return web.json_response(result, status=status)
 
     async def _handle_session(self, request: web.Request) -> web.Response:
         body = await self._parse_json_body(request)
@@ -380,7 +420,12 @@ class VerifyWebServer:
             init_data.validator_id, init_data.rid, init_data.user_id
         )
         if not passed.ok:
-            status = 403 if passed.code == "not_owner" else 410
+            if passed.code == "not_owner":
+                status = 403
+            elif passed.code == "execution_failed":
+                status = 503
+            else:
+                status = 410
             return web.json_response({"ok": False, "code": passed.code}, status=status)
 
         return web.json_response({"ok": True, "chat_name": passed.chat_name})
