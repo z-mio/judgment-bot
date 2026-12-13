@@ -143,6 +143,11 @@ class RiskClient:
     async def start(self) -> None:
         if not self.configured or self._worker:
             return
+        if bs.risk_api_url and bs.risk_api_url.lower().startswith("http://"):
+            logger.warning(
+                "RISK_API_URL 使用明文 HTTP, 上报的用户/群标识对链路观察者可见, "
+                "仅在可信内网/容器网络中可接受, 公网请改用 HTTPS"
+            )
         timeout = aiohttp.ClientTimeout(
             total=READ_TIMEOUT_SECONDS + CONNECT_TIMEOUT_SECONDS,
             connect=CONNECT_TIMEOUT_SECONDS,
