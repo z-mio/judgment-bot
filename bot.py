@@ -12,9 +12,12 @@ from plugins.verify import (
     cancel_all_verify_tasks,
     check_turnstile_session,
     complete_turnstile_verify,
+    handle_risk_decision,
+    degrade_active_miniapp_sessions,
     restore_verify_sessions,
 )
 from services.redis_client import check_redis_connection, rc
+from services.risk_client import risk_client
 from services.verify_web import VerifyWebServer
 
 logger = logger.bind(name="Bot")
@@ -37,17 +40,21 @@ class JudgmentBot(Client):
     async def start(self, **kwargs) -> Client:
         if not await check_redis_connection():
             raise SystemExit(1)
+        risk_client.set_unavailable_handler(
+            lambda: degrade_active_miniapp_sessions(self)
+        )
+        await risk_client.start()
         await super().start(**kwargs)
         await self.set_menu()
         await restore_verify_sessions(self)
         await restore_comment_verify_sessions(self)
-        if bs.turnstile_site_key and bs.turnstile_secret_key:
+        if bs.turnstile_enabled or (bs.risk_api_url and bs.risk_api_secret):
             self._verify_web = VerifyWebServer(
                 host=bs.verify_web_host,
                 port=bs.verify_web_port,
                 bot_token=bs.bot_token,
-                site_key=bs.turnstile_site_key,
-                secret_key=bs.turnstile_secret_key,
+                site_key=bs.turnstile_site_key or "",
+                secret_key=bs.turnstile_secret_key or "",
                 expected_hostname=bs.turnstile_hostname,
                 on_check_session=lambda vid, rid, uid, fetch_name: check_turnstile_session(
                     self, vid, rid, uid, fetch_chat_name=fetch_name
@@ -55,6 +62,9 @@ class JudgmentBot(Client):
                 on_verify_pass=lambda vid, rid, uid: complete_turnstile_verify(
                     self, vid, rid, uid
                 ),
+                on_risk_decision=lambda payload: handle_risk_decision(self, payload),
+                risk_api_secret=bs.risk_api_secret,
+                risk_key_version=bs.risk_key_version,
             )
             await self._verify_web.start()
         return self
@@ -66,6 +76,8 @@ class JudgmentBot(Client):
             self._verify_web = None
         await cancel_all_verify_tasks()
         await cancel_all_comment_verify_tasks()
+        risk_client.set_unavailable_handler(None)
+        await risk_client.stop()
         await rc.aclose()
         await super().stop(*args)
         await logger.complete()

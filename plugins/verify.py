@@ -46,6 +46,7 @@ from plugins.helpers import (
 )
 from services.redis_client import rc
 from services.raid_guard_manager import raid_guard_manager
+from services.risk_client import global_risk_mode, now_ms, risk_client
 from services.verify_fail_manager import verify_fail_manager
 from services.verify_web import SessionCheckResult, VerifyPassResult
 
@@ -141,6 +142,9 @@ class VerifySession:
     refresh_at: int | None = None
     timeout_at: int | None = None
     dm_msg_id: int | None = None
+    join_ts_ms: int = 0
+    prompt_ts_ms: int | None = None
+    start_count: int = 0
 
     @classmethod
     def create(
@@ -151,6 +155,7 @@ class VerifySession:
             user_id=user_id,
             rid=secrets.token_urlsafe(8),
             mode=mode,
+            join_ts_ms=now_ms(),
         )
 
     @classmethod
@@ -165,6 +170,9 @@ class VerifySession:
         refresh_at = data.get("refresh_at")
         timeout_at = data.get("timeout_at")
         dm_msg_id = data.get("dm_msg_id")
+        join_ts_ms = data.get("join_ts_ms", 0)
+        prompt_ts_ms = data.get("prompt_ts_ms")
+        start_count = data.get("start_count", 0)
 
         if not isinstance(chat_id, int):
             raise ValueError("invalid chat_id")
@@ -184,6 +192,12 @@ class VerifySession:
             raise ValueError("invalid timeout_at")
         if dm_msg_id is not None and not isinstance(dm_msg_id, int):
             raise ValueError("invalid dm_msg_id")
+        if not isinstance(join_ts_ms, int):
+            raise ValueError("invalid join_ts_ms")
+        if prompt_ts_ms is not None and not isinstance(prompt_ts_ms, int):
+            raise ValueError("invalid prompt_ts_ms")
+        if not isinstance(start_count, int):
+            raise ValueError("invalid start_count")
 
         return cls(
             chat_id=chat_id,
@@ -195,6 +209,9 @@ class VerifySession:
             refresh_at=refresh_at,
             timeout_at=timeout_at,
             dm_msg_id=dm_msg_id,
+            join_ts_ms=join_ts_ms,
+            prompt_ts_ms=prompt_ts_ms,
+            start_count=start_count,
         )
 
     @property
@@ -203,7 +220,7 @@ class VerifySession:
 
     @property
     def startapp_param(self) -> str:
-        return f"{self.validator_id}{self.rid}"
+        return f"{self.validator_id}{self.rid}_c{self.chat_id}_u{self.user_id}"
 
     @property
     def current_verify_msg_id(self) -> int:
@@ -223,6 +240,9 @@ class VerifySession:
                 "refresh_at": self.refresh_at,
                 "timeout_at": self.timeout_at,
                 "dm_msg_id": self.dm_msg_id,
+                "join_ts_ms": self.join_ts_ms,
+                "prompt_ts_ms": self.prompt_ts_ms,
+                "start_count": self.start_count,
             },
             separators=(",", ":"),
         )
@@ -284,9 +304,14 @@ def verify_chat_key(chat_id: int) -> str:
     return f"verify_chat:{chat_id}"
 
 
+def verify_rid_key(rid: str) -> str:
+    return f"verify_rid:{rid}"
+
+
 async def save_session(session: VerifySession) -> None:
     async with rc.pipeline() as pipe:
         pipe.set(session.validator_id, session.dumps(), ex=VERIFY_SESSION_TTL_SECONDS)
+        pipe.set(verify_rid_key(session.rid), session.validator_id, ex=VERIFY_SESSION_TTL_SECONDS)
         pipe.sadd(verify_chat_key(session.chat_id), session.validator_id)
         await pipe.execute()
 
@@ -298,6 +323,16 @@ async def load_session(validator_id: str) -> VerifySession | None:
     if not isinstance(raw, str):
         raise ValueError("invalid session data")
     return VerifySession.loads(raw)
+
+
+async def load_session_by_rid(rid: str) -> VerifySession | None:
+    validator_id = await rc.get(verify_rid_key(rid))
+    if not isinstance(validator_id, str):
+        return None
+    session = await load_session(validator_id)
+    if not session or session.rid != rid:
+        return None
+    return session
 
 
 async def update_waiting_session(
@@ -341,6 +376,20 @@ async def set_dm_msg_id(session: VerifySession, dm_msg_id: int) -> bool:
     return await update_waiting_session(session, set_msg_id)
 
 
+async def mark_session_start(session: VerifySession) -> int:
+    start_count = 0
+
+    def increment(current: VerifySession) -> None:
+        nonlocal start_count
+        current.start_count += 1
+        start_count = current.start_count
+
+    if not await update_waiting_session(session, increment):
+        return session.start_count
+    session.start_count = start_count
+    return start_count
+
+
 async def delete_session_if_current(session: VerifySession) -> None:
     async with SESSION_LOCKS[session.validator_id]:
         current = await load_session(session.validator_id)
@@ -348,8 +397,10 @@ async def delete_session_if_current(session: VerifySession) -> None:
             async with rc.pipeline() as pipe:
                 if current.state == STATE_PASSED:
                     pipe.expire(session.validator_id, PASSED_SESSION_GRACE_SECONDS)
+                    pipe.expire(verify_rid_key(session.rid), PASSED_SESSION_GRACE_SECONDS)
                 else:
                     pipe.delete(session.validator_id)
+                    pipe.delete(verify_rid_key(session.rid))
                 pipe.srem(verify_chat_key(session.chat_id), session.validator_id)
                 await pipe.execute()
 
@@ -376,6 +427,40 @@ async def record_verify_result(chat_id: int, rid: str, passed: bool) -> None:
     except Exception:
         logger.exception(
             f"记录验证结果失败: chat_id={chat_id} | rid={rid} | passed={passed}"
+        )
+
+
+async def risk_event_meta(session: VerifySession, *, raid_mode: bool = False) -> dict[str, Any]:
+    try:
+        force_challenge = await raid_guard_manager.is_force_challenge(session.chat_id)
+    except Exception:
+        logger.exception(f"读取慢滴强制挑战状态失败: chat_id={session.chat_id}")
+        force_challenge = False
+    return {
+        "join_ts_ms": session.join_ts_ms,
+        "prompt_ts_ms": session.prompt_ts_ms,
+        "start_count": session.start_count,
+        "raid_mode": raid_mode,
+        "force_challenge": force_challenge,
+        "bot_mode": global_risk_mode(),
+    }
+
+
+async def emit_risk_event(
+    event: str, session: VerifySession, *, raid_mode: bool = False
+) -> None:
+    try:
+        await risk_client.emit(
+            event,
+            rid=session.rid,
+            user_id=session.user_id,
+            chat_id=session.chat_id,
+            meta=await risk_event_meta(session, raid_mode=raid_mode),
+        )
+    except Exception:
+        logger.exception(
+            f"写入风控事件失败: event={event} | user_id={session.user_id} | "
+            f"chat_id={session.chat_id} | rid={session.rid}"
         )
 
 
@@ -574,6 +659,7 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
         return
     session.verify_msg_id = verify_msg.id
     session.state = STATE_WAITING_CLICK
+    session.prompt_ts_ms = now_ms()
     if session.mode == MODE_TURNSTILE:
         session.refresh_at = None
         session.timeout_at = int(time.time()) + TURNSTILE_TIMEOUT_SECONDS
@@ -581,6 +667,17 @@ async def send_start_verify_message(client: Client, context: VerifyContext) -> N
         session.refresh_at = int(time.time()) + wait_seconds
         session.timeout_at = None
     await save_session(session)
+    await emit_risk_event("prompt_sent", session)
+
+    # 保存后立即复核外部可用性, 关闭「故障扫描时会话尚未保存」的竞态窗口:
+    # 扫描先于保存发生时这里的复核兜底, 扫描晚于保存发生时扫描自身可见
+    if (
+        session.mode == MODE_TURNSTILE
+        and miniapp_via_risk()
+        and not risk_client.available
+        and await downgrade_miniapp_session_to_easy(client, session)
+    ):
+        return
 
     if session.mode == MODE_TURNSTILE:
         schedule_turnstile_prompt_deletion(client, session, int(time.time()))
@@ -744,16 +841,8 @@ async def restore_verify_sessions(client: Client) -> None:
         if session.state != STATE_WAITING_CLICK:
             continue
 
-        if session.mode == MODE_TURNSTILE and not bs.turnstile_enabled:
-            if (session.timeout_at or now) <= now:
-                resume_verify_session(client, session, now)
-                expired += 1
-            else:
-                session.mode = MODE_EASY
-                session.refresh_at = None
-                session.timeout_at = None
-                await save_session(session)
-                await refresh_verify_message(client, session)
+        if session.mode == MODE_TURNSTILE and not miniapp_available():
+            if await downgrade_miniapp_session_to_easy(client, session):
                 resumed += 1
             continue
 
@@ -764,6 +853,78 @@ async def restore_verify_sessions(client: Client) -> None:
 
     if resumed or expired:
         logger.info(f"已恢复验证会话: 继续等待 {resumed} 个 | 按超时处理 {expired} 个")
+
+
+async def downgrade_miniapp_session_to_easy(client: Client, session: VerifySession) -> bool:
+    """外部 Mini App 不可用时, 将会话重置为本地按钮验证。"""
+    async with SESSION_LOCKS[session.validator_id]:
+        current = await load_session(session.validator_id)
+        if (
+            not current
+            or current.rid != session.rid
+            or current.state != STATE_WAITING_CLICK
+            or current.mode != MODE_TURNSTILE
+        ):
+            return False
+        cancel_verify_tasks(current)
+        current.mode = MODE_EASY
+        current.refresh_at = None
+        current.timeout_at = None
+        await save_session(current)
+
+    await refresh_verify_message(client, current)
+    if current.dm_msg_id:
+        try:
+            await client.edit_message_text(
+                chat_id=current.user_id,
+                message_id=current.dm_msg_id,
+                text="网页验证暂时不可用, 请回到群组点击按钮完成验证\n"
+                "Web verification is temporarily unavailable; please return to the group and use the button.",
+            )
+        except Exception:
+            logger.debug(
+                f"更新 Mini App 私聊回退提示失败: user_id={current.user_id} | rid={current.rid}"
+            )
+    return True
+
+
+def miniapp_via_risk() -> bool:
+    """Mini App 指向外部风控服务时, 网页可用性取决于风控服务而非本地 Turnstile 密钥。"""
+    return risk_client.configured and global_risk_mode() != "off"
+
+
+def miniapp_available() -> bool:
+    if miniapp_via_risk():
+        return risk_client.available
+    return bs.turnstile_enabled
+
+
+async def degrade_active_miniapp_sessions(client: Client) -> None:
+    """风控服务故障时, 不放弃用户, 将进行中的外部验证改为本地按钮。"""
+    if not miniapp_via_risk():
+        return
+    changed = 0
+    async for key in rc.scan_iter(match="[0-9a-f]" * 8, count=100):
+        try:
+            session = await load_session(key)
+        except Exception:
+            continue
+        if (
+            not session
+            or session.validator_id != key
+            or session.state != STATE_WAITING_CLICK
+            or session.mode != MODE_TURNSTILE
+        ):
+            continue
+        try:
+            changed += int(await downgrade_miniapp_session_to_easy(client, session))
+        except Exception:
+            logger.exception(
+                f"Mini App 故障回退失败: user_id={session.user_id} | "
+                f"chat_id={session.chat_id} | rid={session.rid}"
+            )
+    if changed:
+        logger.warning(f"风控验证服务不可用, 已将 {changed} 个进行中会话回退为按钮验证")
 
 
 def build_verify_markup(
@@ -834,9 +995,9 @@ async def finish_comment_verification_after_pass(
         logger.warning(f"清理旧评论验证失败: user_id={user_id} | chat_id={chat_id} | {e}")
 
 
-async def grant_verified_member(client: Client, session: VerifySession) -> None:
-    await record_verify_result(session.chat_id, session.rid, passed=True)
+async def grant_verified_member(client: Client, session: VerifySession) -> bool:
     await clear_verify_failed(session.chat_id, session.user_id)
+    restored = False
     for attempt in range(1, 4):
         try:
             await client.restrict_chat_member(
@@ -844,6 +1005,7 @@ async def grant_verified_member(client: Client, session: VerifySession) -> None:
                 session.user_id,
                 permissions=full_chat_permissions(),
             )
+            restored = True
             break
         except Exception:
             if attempt == 3:
@@ -858,9 +1020,63 @@ async def grant_verified_member(client: Client, session: VerifySession) -> None:
                     f"rid={session.rid}"
                 )
                 await asyncio.sleep(0.5)
-    await finish_comment_verification_after_pass(
-        client, session.chat_id, session.user_id
-    )
+    await record_verify_result(session.chat_id, session.rid, passed=restored)
+    if restored:
+        await emit_risk_event("pass", session)
+        await emit_risk_event("permissions_restored", session)
+        await finish_comment_verification_after_pass(
+            client, session.chat_id, session.user_id
+        )
+    return restored
+
+
+async def finish_session_with_grant(
+    client: Client, session: VerifySession
+) -> tuple[VerifyContext | None, str]:
+    """在会话锁内恢复权限并置为通过, 避免与超时/重试回调并发交错。"""
+    async with SESSION_LOCKS[session.validator_id]:
+        current = await load_session(session.validator_id)
+        if (
+            not current
+            or current.rid != session.rid
+            or current.state != STATE_WAITING_CLICK
+        ):
+            return None, "expired"
+        context = await init_context(client, current)
+        if not context:
+            return None, "execution_failed"
+        if not await grant_verified_member(client, current):
+            return context, "execution_failed"
+        current.state = STATE_PASSED
+        await save_session(current)
+        session.state = STATE_PASSED
+        return context, "ok"
+
+
+async def finish_session_with_deny(
+    client: Client, session: VerifySession
+) -> str:
+    """在会话锁内执行临时踢出并置为失败; 踢出失败时保留等待态, 回调可重试。"""
+    async with SESSION_LOCKS[session.validator_id]:
+        current = await load_session(session.validator_id)
+        if (
+            not current
+            or current.rid != session.rid
+            or current.state != STATE_WAITING_CLICK
+        ):
+            return "expired"
+        try:
+            await temp_ban(client, current.chat_id, current.user_id)
+        except Exception:
+            logger.exception(
+                f"风控拒绝临时踢出失败: user_id={current.user_id} | "
+                f"chat_id={current.chat_id} | rid={current.rid}"
+            )
+            return "execution_failed"
+        current.state = STATE_FAILED
+        await save_session(current)
+        session.state = STATE_FAILED
+        return "ok"
 
 
 async def check_turnstile_session(
@@ -936,16 +1152,13 @@ async def complete_turnstile_verify(
         return VerifyPassResult(ok=False, code="not_owner")
     if session.state == STATE_PASSED:
         return VerifyPassResult(ok=False, code="already_passed")
-    if not await finish_session(session, STATE_PASSED):
-        return VerifyPassResult(ok=False, code="expired")
-
-    context = await init_context(client, session)
-    if not context:
-        await verify_end(session)
+    context, grant_status = await finish_session_with_grant(client, session)
+    if grant_status == "execution_failed":
+        return VerifyPassResult(ok=False, code="execution_failed")
+    if not context or grant_status != "ok":
         return VerifyPassResult(ok=False, code="expired")
 
     try:
-        await grant_verified_member(client, session)
         await update_turnstile_dm_passed(client, context)
         task = asyncio.create_task(end_text(client, context, "验证通过"))
         BACKGROUND_TASKS.add(task)
@@ -963,7 +1176,6 @@ async def complete_turnstile_verify(
 
 async def verify_pass(client: Client, context: VerifyContext, message: Message) -> None:
     session = context.session
-    await grant_verified_member(client, session)
     await message.reply(
         f"**{get_md_chat_link(context.chat)} 验证通过**",
         reply_markup=Ikm([[Ikb(text="返回群组", url=u)]])
@@ -1001,6 +1213,7 @@ async def verify_timeout(client: Client, session: VerifySession) -> None:
 
     await record_verify_result(session.chat_id, session.rid, passed=False)
     await mark_verify_failed(session.chat_id, session.user_id)
+    await emit_risk_event("timeout", session)
 
     context = await init_context(client, session)
     if not context:
@@ -1023,7 +1236,14 @@ async def admin_verify_pass(
     client: Client, context: VerifyContext, callback: CallbackQuery
 ) -> None:
     session = context.session
-    await grant_verified_member(client, session)
+    await risk_client.feedback(
+        "false_positive",
+        user_id=session.user_id,
+        chat_id=session.chat_id,
+        actor_type="admin",
+        actor_id=callback.from_user.id,
+        rid=session.rid,
+    )
     await update_turnstile_dm_passed(client, context)
     await callback.answer("已通过")
     await end_text(
@@ -1043,6 +1263,14 @@ async def admin_verify_fail(
 ) -> None:
     session = context.session
     await record_verify_result(session.chat_id, session.rid, passed=False)
+    await risk_client.feedback(
+        "spam_confirmed",
+        user_id=session.user_id,
+        chat_id=session.chat_id,
+        actor_type="admin",
+        actor_id=callback.from_user.id,
+        rid=session.rid,
+    )
     await client.ban_chat_member(session.chat_id, session.user_id)
     await callback.answer("已永久踢出")
     await end_text(
@@ -1055,6 +1283,93 @@ async def admin_verify_fail(
         f"user_id={session.user_id} | chat_id={session.chat_id} | "
         f"chat={chat_display_name(context.chat)} | admin_id={callback.from_user.id}"
     )
+
+
+def map_risk_action(decision: str, mode: str, *, challenge_final: bool = False) -> str:
+    if mode == "shadow" or mode == "off":
+        return "allow"
+    if mode == "challenge_only" and decision == "deny" and not challenge_final:
+        return "challenge"
+    return decision
+
+
+async def handle_risk_decision(client: Client, payload: dict[str, Any]) -> dict[str, Any]:
+    rid = payload.get("rid")
+    user_id = payload.get("user_id")
+    chat_id = payload.get("chat_id")
+    decision = payload.get("decision")
+    decision_id = payload.get("decision_id")
+    if (
+        not isinstance(rid, str)
+        or not isinstance(user_id, int)
+        or not isinstance(chat_id, int)
+        or decision not in {"allow", "challenge", "deny"}
+        or not isinstance(decision_id, str)
+        or not decision_id
+    ):
+        return {"ok": False, "code": "invalid_request"}
+
+    mode = global_risk_mode()
+    action = map_risk_action(
+        decision, mode, challenge_final=payload.get("challenge_final") is True
+    )
+    session = await load_session_by_rid(rid)
+    if not session or session.user_id != user_id or session.chat_id != chat_id:
+        return {"ok": False, "code": "expired", "action": "expired"}
+
+    logger.info(
+        f"收到风控决策: user_id={user_id} | chat_id={chat_id} | rid={rid} | "
+        f"decision={decision} | action={action} | mode={mode} | decision_id={decision_id}"
+    )
+
+    if session.state == STATE_PASSED:
+        return {"ok": True, "code": "already_passed", "action": "allow"}
+    if session.state in {STATE_FAILED, STATE_TIMEOUT}:
+        return {"ok": True, "code": "already_final", "action": "expired"}
+
+    if action == "challenge":
+        return {"ok": True, "code": "ok", "action": action}
+
+    if action == "allow":
+        context, grant_status = await finish_session_with_grant(client, session)
+        if grant_status == "execution_failed":
+            return {"ok": False, "code": "execution_failed", "action": "error"}
+        if not context or grant_status != "ok":
+            current = await load_session(session.validator_id)
+            if current and current.state == STATE_PASSED:
+                return {"ok": True, "code": "already_passed", "action": "allow"}
+            return {"ok": False, "code": "expired", "action": "expired"}
+        await update_turnstile_dm_passed(client, context)
+        task = asyncio.create_task(end_text(client, context, "验证通过"))
+        BACKGROUND_TASKS.add(task)
+        task.add_done_callback(BACKGROUND_TASKS.discard)
+        await verify_end(session)
+        logger.info(
+            f"风控放行完成: user_id={user_id} | chat_id={chat_id} | "
+            f"rid={rid} | decision_id={decision_id}"
+        )
+        return {"ok": True, "code": "ok", "action": action}
+
+    deny_status = await finish_session_with_deny(client, session)
+    if deny_status == "expired":
+        return {"ok": False, "code": "expired", "action": "expired"}
+    if deny_status != "ok":
+        return {"ok": False, "code": "execution_failed", "action": "error"}
+
+    await record_verify_result(session.chat_id, session.rid, passed=False)
+    await mark_verify_failed(session.chat_id, session.user_id)
+    context = await init_context(client, session)
+    if context:
+        task = asyncio.create_task(end_text(client, context, "验证未通过"))
+        BACKGROUND_TASKS.add(task)
+        task.add_done_callback(BACKGROUND_TASKS.discard)
+    await emit_risk_event("deny_applied", session)
+    await verify_end(session)
+    logger.info(
+        f"风控拒绝完成: user_id={user_id} | chat_id={chat_id} | "
+        f"rid={rid} | decision_id={decision_id}"
+    )
+    return {"ok": True, "code": "ok", "action": action}
 
 
 async def end_text(client: Client, context: VerifyContext, text: str) -> None:
@@ -1097,6 +1412,17 @@ async def verify_end(session: VerifySession) -> None:
     )
 
 
+async def prepare_pass_session(
+    client: Client, data: CQData | StartData
+) -> tuple[VerifySession | None, VerifyContext | None, str]:
+    """原子完成通过态权限恢复; 执行失败时保留会话便于重试。"""
+    session = await load_current_session(data.validator_id, data.rid)
+    if not session:
+        return None, None, "expired"
+    context, result = await finish_session_with_grant(client, session)
+    return session, context, result
+
+
 async def take_pending_session(data: CQData | StartData) -> VerifySession | None:
     """取出待验证会话并标记最终状态, 无效或已结束返回 None"""
     session = await load_current_session(data.validator_id, data.rid)
@@ -1109,6 +1435,20 @@ async def take_pending_session(data: CQData | StartData) -> VerifySession | None
 async def progress_callback(
     client: Client, callback: CallbackQuery, data: CQData
 ) -> None:
+    if data.value == "pass":
+        session, context, result = await prepare_pass_session(client, data)
+        if result == "execution_failed":
+            await callback.answer("权限恢复失败, 请稍后重试", show_alert=True)
+            return
+        if not session or not context:
+            await callback.answer("验证已过期", show_alert=True)
+            return
+        try:
+            await admin_verify_pass(client, context, callback)
+        finally:
+            await verify_end(session)
+        return
+
     session = await take_pending_session(data)
     if not session:
         await callback.answer("验证已过期", show_alert=True)
@@ -1120,15 +1460,27 @@ async def progress_callback(
         return
 
     try:
-        if data.value == "pass":
-            await admin_verify_pass(client, context, callback)
-        elif data.value == "fail":
+        if data.value == "fail":
             await admin_verify_fail(client, context, callback)
     finally:
         await verify_end(session)
 
 
 async def progress_start(client: Client, message: Message, data: StartData) -> None:
+    if data.value == "pass":
+        session, context, result = await prepare_pass_session(client, data)
+        if result == "execution_failed":
+            await message.reply("权限恢复失败, 请稍后重试")
+            return
+        if not session or not context:
+            await message.reply("验证已过期")
+            return
+        try:
+            await verify_pass(client, context, message)
+        finally:
+            await verify_end(session)
+        return
+
     session = await take_pending_session(data)
     if not session:
         await message.reply("验证已过期")
@@ -1140,9 +1492,7 @@ async def progress_start(client: Client, message: Message, data: StartData) -> N
         return
 
     try:
-        if data.value == "pass":
-            await verify_pass(client, context, message)
-        elif data.value == "fail":
+        if data.value == "fail":
             await verify_fail(client, context, message)
     finally:
         await verify_end(session)
@@ -1161,12 +1511,17 @@ async def verify(client: Client, event: ChatMemberUpdated) -> None:
     if not user:
         return
 
+    verify_mode: VerifyMode = (
+        MODE_TURNSTILE if miniapp_available() else MODE_EASY
+    )
+    session = VerifySession.create(chat_id, user.id, mode=verify_mode)
     try:
         await raid_guard_manager.record_join(chat_id, user.id)
         mode, newly = await raid_guard_manager.evaluate(chat_id)
     except Exception:
         logger.exception(f"防轰炸状态检查失败: user_id={user.id} | chat_id={chat_id}")
         mode, newly = None, False
+    await emit_risk_event("join", session, raid_mode=bool(mode))
     if mode:
         await silent_kick(client, chat_id, user.id, user.full_name or str(user.id))
         if newly:
@@ -1174,8 +1529,6 @@ async def verify(client: Client, event: ChatMemberUpdated) -> None:
             await clear_pending_verifies(client, chat_id)
         return
 
-    verify_mode: VerifyMode = MODE_TURNSTILE if bs.turnstile_enabled else MODE_EASY
-    session = VerifySession.create(chat_id, user.id, mode=verify_mode)
     context = await init_context(client, session)
     if not context:
         return
@@ -1266,6 +1619,8 @@ async def start_handler(client: Client, message: Message) -> None:
         await message.reply("这不是你的验证")
         message.stop_propagation()
         return
+    await mark_session_start(session)
+    await emit_risk_event("start", session)
     if session.mode == MODE_TURNSTILE:
         if session.state == STATE_PASSED:
             await message.reply("你已通过验证")
@@ -1274,7 +1629,6 @@ async def start_handler(client: Client, message: Message) -> None:
         if (
             data.operate != "verify"
             or data.value != "turnstile"
-            or not bs.turnstile_enabled
             or session.state != STATE_WAITING_CLICK
         ):
             await message.reply("验证已过期")

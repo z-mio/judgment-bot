@@ -24,6 +24,7 @@ from plugins.helpers import (
     member_is_admin,
 )
 from services.kick_cooldown_manager import kick_cooldown
+from services.risk_client import risk_client
 from utils.formatting import format_seconds
 
 logger = logger.bind(name="Kick")
@@ -394,6 +395,13 @@ async def member_kick(
     if not ban_success:
         await kick_cooldown.clear_cooldown(chat_id, action_user_id)
         return
+    await risk_client.feedback(
+        "spam_confirmed",
+        user_id=target_user_id,
+        chat_id=chat_id,
+        actor_type="member_30d",
+        actor_id=action_user_id,
+    )
     if not target_member or not target_member.user or target_member.user.is_bot:
         return
 
@@ -426,6 +434,13 @@ async def admin_kick(cli: Client, msg: Message) -> None:
         await msg.reply("击落失败")
         return
 
+    await risk_client.feedback(
+        "spam_confirmed",
+        user_id=target_user_id,
+        chat_id=chat_id,
+        actor_type="admin",
+        actor_id=msg.from_user.id if msg.from_user else None,
+    )
     m = await msg.reply("已击落")
     deleted = await delete_member_messages(cli, chat_id, target_user_id, rm.id)
     message_ids = [msg.id]
